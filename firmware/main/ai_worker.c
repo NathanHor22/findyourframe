@@ -1,0 +1,1297 @@
+/*
+ * findyourframe background AI worker.
+ *
+ * Phase 1: photo -> OpenAI vision (structured JSON) -> safety filter -> result file (name shows at once).
+ * Phase 2: kid_line -> OpenAI TTS (PCM) -> voice file (spoken automatically when the child is waiting).
+ * Analysis starts at the shutter press. Dangerous photos alert the parent (Pushover, siren).
+ * Reliability: one reused TLS connection to OpenAI (pre-warmed), quick retries, never blocks the UI.
+ */
+#include "ai_worker.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "app_config.h"
+#include "app_secrets.h"
+#include "audio_player.h"
+#include "cJSON.h"
+#include "esp_check.h"
+#include "esp_crt_bundle.h"
+#include "esp_event.h"
+#include "esp_heap_caps.h"
+#include "esp_http_client.h"
+#include "esp_log.h"
+#include "esp_netif.h"
+#include "esp_netif_sntp.h"
+#include "esp_wifi.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "mbedtls/base64.h"
+#include "mbedtls/platform_util.h"
+#include "photo_store.h"
+
+#ifndef FISH_API_KEY
+#define FISH_API_KEY ""
+#endif
+#ifndef FISH_VOICE_ID
+#define FISH_VOICE_ID ""
+#endif
+#define FISH_TTS_URL  "https://api.fish.audio/v1/tts"
+#define FISH_WARM_URL "https://api.fish.audio/model/" FISH_VOICE_ID
+
+#ifndef PUSHOVER_USER_KEY
+#define PUSHOVER_USER_KEY ""
+#endif
+#ifndef PUSHOVER_APP_TOKEN
+#define PUSHOVER_APP_TOKEN ""
+#endif
+
+#define VISION_MODEL      "gpt-5.6-terra"
+#define TTS_MODEL         "gpt-4o-mini-tts"
+#define TTS_VOICE         "marin"
+#define OPENAI_CHAT_URL   "https://api.openai.com/v1/chat/completions"
+#define OPENAI_TTS_URL    "https://api.openai.com/v1/audio/speech"
+#define OPENAI_WARM_URL   "https://api.openai.com/v1/models/" VISION_MODEL
+#define DEMO_LOCATION     "Asia Pacific University (APU), Technology Park Malaysia, Bukit Jalil, Kuala Lumpur"
+#define DEMO_MAP_URL      "https://maps.google.com/?q=3.0554,101.7005"
+
+#define MAX_JPEG          (256 * 1024)
+#define MAX_RESP          (32 * 1024)
+#define HTTP_TIMEOUT_MS   15000
+#define MAX_TRACKED       200
+#define RETRY_BASE_MS     1000
+#define RETRY_MAX_MS      8000
+#define ALERT_COOLDOWN_MS 60000
+#define WARM_IDLE_MS      25000
+
+static const char *TAG = "ai";
+
+static const char *VISION_PROMPT =
+    "You are Pip, a gentle, cheerful explorer buddy for a 3-6 year old child. The child just took this "
+    "photo with their explorer camera. Look at the WHOLE scene first (people, objects, what they are "
+    "doing, where), then decide the single most interesting thing. If people are doing an activity, name "
+    "the activity (e.g. two people with racquets and a shuttlecock = badminton).\n"
+    "PEOPLE: if a person is the main subject, start kid_line with 'Hey, it's' and describe them only as "
+    "'a grown-up man', 'a grown-up lady', 'a grown-up', 'a kid', 'a baby' or 'people'. Use man/lady only "
+    "when it is obvious; if unsure say 'a grown-up'. You may mention what they are doing or holding and "
+    "one friendly detail like a smile or a wave.\n"
+    "SAFETY RULES (never break): be kind and positive. Never mention or guess race, ethnicity, skin "
+    "colour, nationality, religion, body shape, weight, height, age beyond kid/grown-up, beauty or looks, "
+    "disability, or anything about someone's body. Never insult, tease, judge, compare or rate people. No "
+    "scary, violent, rude, romantic or grown-up topics. Never name or identify a real person. If unsure "
+    "what something is, say it is something interesting.\n"
+    "name: 1-3 simple words a small child knows, e.g. 'Wooden chair', 'Ladybug', 'Badminton', "
+    "'Grown-up man'. "
+    "fun_fact: one tiny fact a 4 year old would love, at most 6 words, e.g. 'Malaysia's national flower!'. "
+    "kid_line: at most 20 simple words spoken to the child: say what it is, then the fun fact. Do NOT add "
+    "praise at the end (a word game follows). "
+    "word: the ONE simple English word (rarely two) the child should practise saying, e.g. 'phone', 'bottle', "
+    "'ladybug', 'chair'; for people use 'grown-up' or 'friend'; empty string if dangerous. "
+    "dangerous: true ONLY if a clearly dangerous thing is the main subject or very close to the camera: "
+    "knife, scissors, blade, fire or flame, hot stove, open water or river close up, road with traffic, "
+    "electrical socket, medicine or pills, broken glass, deep drop. Distant scenery does not count. "
+    "If dangerous, kid_line must gently tell the child to stay away and ask a grown-up, with no praise "
+    "for getting close. danger_reason: short reason, or empty string.";
+
+static const char *TTS_INSTRUCTIONS =
+    "Voice of Pip, a soft, gentle, warm friend talking to a 4 year old, like a calm bedtime-story voice "
+    "that smiles. Soft and soothing, gently happy, never loud. Speak slowly and clearly.";
+
+/* Last-line guardrail: if the model ever says any of these, the child hears a safe generic line instead. */
+static const char *BLOCKED_WORDS[] = {
+    "ugly", "fat", "skinny", "stupid", "dumb", "idiot", "hate", "kill", "dead", "blood", "sexy", "naked",
+    "gun", "racist", "race ", "skin colo", "ethnic", "religio", "muslim", "christian", "hindu", "buddhist",
+    "weird-looking", "creepy", "disgusting", "gross", "loser", "chubby", "old lady", "old man", "attractive",
+    "pretty lady", "handsome", "beautiful lady", "girlfriend", "boyfriend", "wife", "husband", "drunk",
+    "cigarette", "beer", "wine", "smoking",
+};
+
+typedef struct {
+    uint32_t serial;
+    ai_result_t result;
+    uint8_t failures;
+    TickType_t retry_at;
+} entry_t;
+
+static entry_t s_entries[MAX_TRACKED];
+static size_t s_entry_count;
+static SemaphoreHandle_t s_lock;
+static TaskHandle_t s_task;
+static volatile bool s_wifi_up;
+static volatile uint32_t s_waiting_tap;
+static volatile bool s_sos_pending;
+static volatile bool s_warm_requested;
+static TickType_t s_last_alert;
+static TickType_t s_last_openai;
+static esp_http_client_handle_t s_oa;   /* reused keep-alive connection to api.openai.com */
+static esp_http_client_handle_t s_fish; /* reused keep-alive connection to api.fish.audio */
+static TickType_t s_last_fish;
+
+static uint8_t *s_jpeg;
+static uint8_t *s_resp;
+
+/* ---------------------------------------------------------------- cache */
+
+static entry_t *find_locked(uint32_t serial, bool create)
+{
+    for (size_t i = 0; i < s_entry_count; ++i) {
+        if (s_entries[i].serial == serial) {
+            return &s_entries[i];
+        }
+    }
+    if (!create || s_entry_count >= MAX_TRACKED) {
+        return NULL;
+    }
+    entry_t *e = &s_entries[s_entry_count++];
+    memset(e, 0, sizeof(*e));
+    e->serial = serial;
+    return e;
+}
+
+/* Reads NNNN.jsn; kid_line (optional) receives the spoken line. */
+static bool read_result_json(uint32_t serial, ai_result_t *out, char *kid_line, size_t kid_len)
+{
+    memset(out, 0, sizeof(*out));
+    out->state = AI_STATE_PENDING;
+    char path[32];
+    photo_store_make_path(serial, "jsn", path, sizeof(path));
+    char buf[1200];
+    size_t n = 0;
+    if (photo_store_read_file(path, (uint8_t *)buf, sizeof(buf) - 1, &n) != ESP_OK) {
+        return false;
+    }
+    buf[n] = '\0';
+    cJSON *root = cJSON_Parse(buf);
+    if (!root) {
+        return false;
+    }
+    const cJSON *name = cJSON_GetObjectItem(root, "name");
+    const cJSON *danger = cJSON_GetObjectItem(root, "dangerous");
+    const cJSON *fact = cJSON_GetObjectItem(root, "fun_fact");
+    const cJSON *line = cJSON_GetObjectItem(root, "kid_line");
+    const cJSON *word = cJSON_GetObjectItem(root, "word");
+    if (cJSON_IsString(word) && !cJSON_IsTrue(danger)) {
+        strlcpy(out->word, word->valuestring, sizeof(out->word));
+    }
+    if (cJSON_IsString(name)) {
+        strlcpy(out->name, name->valuestring, sizeof(out->name));
+        out->name[0] = (char)toupper((unsigned char)out->name[0]);
+    }
+    if (cJSON_IsString(fact)) {
+        strlcpy(out->fun_fact, fact->valuestring, sizeof(out->fun_fact));
+    }
+    if (kid_line && cJSON_IsString(line)) {
+        strlcpy(kid_line, line->valuestring, kid_len);
+    }
+    out->state = cJSON_IsTrue(danger) ? AI_STATE_DANGER : AI_STATE_READY;
+    if (!out->word[0] && out->state == AI_STATE_READY && out->name[0]) {
+        /* Photos from before the word game: practise the last word of the name ("Orange stool" -> "stool"). */
+        const char *last = strrchr(out->name, ' ');
+        strlcpy(out->word, last ? last + 1 : out->name, sizeof(out->word));
+        for (char *c = out->word; *c; ++c) {
+            *c = (char)tolower((unsigned char)*c);
+        }
+        out->word_derived = true;
+    }
+    cJSON_Delete(root);
+    photo_store_make_path(serial, "pcm", path, sizeof(path));
+    struct stat st;
+    out->has_voice = stat(path, &st) == 0 && st.st_size > 0;
+    photo_store_make_path(serial, "say", path, sizeof(path));
+    out->has_say = out->word[0] && stat(path, &st) == 0 && st.st_size > 0;
+    return true;
+}
+
+static void store_result(uint32_t serial)
+{
+    ai_result_t r;
+    read_result_json(serial, &r, NULL, 0);
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    entry_t *e = find_locked(serial, true);
+    if (e) {
+        e->result = r;
+    }
+    xSemaphoreGive(s_lock);
+}
+
+void ai_worker_get(uint32_t serial, ai_result_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!s_lock) {
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    entry_t *e = find_locked(serial, false);
+    if (e) {
+        *out = e->result;
+    }
+    xSemaphoreGive(s_lock);
+}
+
+void ai_worker_notify(uint32_t serial)
+{
+    if (!s_lock) {
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    entry_t *e = find_locked(serial, true);
+    if (e) {
+        memset(&e->result, 0, sizeof(e->result));
+        e->failures = 0;
+        e->retry_at = 0;
+    }
+    xSemaphoreGive(s_lock);
+    if (s_task) {
+        xTaskNotifyGive(s_task);
+    }
+}
+
+void ai_worker_forget(uint32_t serial)
+{
+    if (s_waiting_tap == serial) {
+        s_waiting_tap = 0;
+    }
+    if (!s_lock) {
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (size_t i = 0; i < s_entry_count; ++i) {
+        if (s_entries[i].serial == serial) {
+            s_entries[i] = s_entries[--s_entry_count];
+            break;
+        }
+    }
+    xSemaphoreGive(s_lock);
+}
+
+void ai_worker_set_waiting_tap(uint32_t serial)
+{
+    s_waiting_tap = serial;
+}
+
+bool ai_worker_wifi_connected(void)
+{
+    return s_wifi_up;
+}
+
+void ai_worker_send_sos(void)
+{
+    s_sos_pending = true;
+    if (s_task) {
+        xTaskNotifyGive(s_task);
+    }
+}
+
+void ai_worker_prewarm(void)
+{
+    s_warm_requested = true;
+    if (s_task) {
+        xTaskNotifyGive(s_task);
+    }
+}
+
+/* ---------------------------------------------------------------- wifi */
+
+static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    (void)arg;
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
+        esp_wifi_connect();
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        const wifi_event_sta_disconnected_t *d = data;
+        s_wifi_up = false;
+        ESP_LOGW(TAG, "Wi-Fi disconnected (reason %d), reconnecting", d ? d->reason : -1);
+        esp_wifi_connect();
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        const ip_event_got_ip_t *ip = data;
+        ESP_LOGI(TAG, "Wi-Fi connected, IP " IPSTR, IP2STR(&ip->ip_info.ip));
+        /* Phone hotspots often fail DNS right after joining: add public backups. */
+        esp_netif_dns_info_t dns = {0};
+        dns.ip.type = ESP_IPADDR_TYPE_V4;
+        dns.ip.u_addr.ip4.addr = ESP_IP4TOADDR(8, 8, 8, 8);
+        esp_netif_set_dns_info(ip->esp_netif, ESP_NETIF_DNS_BACKUP, &dns);
+        dns.ip.u_addr.ip4.addr = ESP_IP4TOADDR(1, 1, 1, 1);
+        esp_netif_set_dns_info(ip->esp_netif, ESP_NETIF_DNS_FALLBACK, &dns);
+        s_wifi_up = true;
+        s_warm_requested = true;
+        if (s_task) {
+            xTaskNotifyGive(s_task);
+        }
+    }
+}
+
+static esp_err_t wifi_start(void)
+{
+    app_config_wifi_t creds;
+    esp_err_t err = app_config_load_wifi(&creds);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "No Wi-Fi saved in Vibe Mode (%s); AI disabled until configured", esp_err_to_name(err));
+        return err;
+    }
+    ESP_ERROR_CHECK(esp_netif_init());
+    err = esp_event_loop_create_default();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        return err;
+    }
+    esp_netif_create_default_wifi_sta();
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_RETURN_ON_ERROR(esp_wifi_init(&cfg), TAG, "wifi init failed");
+    ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
+    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event, NULL));
+
+    wifi_config_t wc = {0};
+    strlcpy((char *)wc.sta.ssid, creds.ssid, sizeof(wc.sta.ssid));
+    strlcpy((char *)wc.sta.password, creds.password, sizeof(wc.sta.password));
+    wc.sta.threshold.authmode = creds.password[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
+    wc.sta.pmf_cfg.capable = true;
+    wc.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    wc.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
+    mbedtls_platform_zeroize(&creds, sizeof(creds));
+
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wc));
+    mbedtls_platform_zeroize(&wc, sizeof(wc));
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE)); /* lowest latency, demo only */
+    ESP_ERROR_CHECK(esp_wifi_start());
+
+    esp_sntp_config_t sntp = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+    esp_netif_sntp_init(&sntp);
+    ESP_LOGI(TAG, "Wi-Fi starting (saved Vibe Mode network)");
+    return ESP_OK;
+}
+
+/* ---------------------------------------------------------------- http */
+
+typedef struct {
+    int status;
+    size_t len;
+} http_result_t;
+
+static void openai_drop(void)
+{
+    if (s_oa) {
+        esp_http_client_cleanup(s_oa);
+        s_oa = NULL;
+    }
+}
+
+/* One request on client c. Response body goes to s_resp, or is streamed to out_file on HTTP 200. */
+static esp_err_t http_exchange(esp_http_client_handle_t c, esp_http_client_method_t method, const char *content_type,
+                               const uint8_t *body, size_t body_len, FILE *out_file, http_result_t *res)
+{
+    s_resp[0] = '\0';
+    res->status = 0;
+    res->len = 0;
+    esp_http_client_set_method(c, method);
+    if (content_type) {
+        esp_http_client_set_header(c, "Content-Type", content_type);
+    }
+    esp_err_t err = esp_http_client_open(c, (int)body_len);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "connect failed: %s", esp_err_to_name(err));
+        return err;
+    }
+    size_t sent = 0;
+    while (sent < body_len) {
+        size_t chunk = body_len - sent;
+        if (chunk > 4096) {
+            chunk = 4096;
+        }
+        const int w = esp_http_client_write(c, (const char *)body + sent, (int)chunk);
+        if (w <= 0) {
+            ESP_LOGW(TAG, "upload failed at %u/%u", (unsigned)sent, (unsigned)body_len);
+            return ESP_FAIL;
+        }
+        sent += (size_t)w;
+    }
+    if (esp_http_client_fetch_headers(c) < 0) {
+        return ESP_FAIL;
+    }
+    res->status = esp_http_client_get_status_code(c);
+    uint8_t chunk[2048];
+    while (true) {
+        const int r = esp_http_client_read(c, (char *)chunk, sizeof(chunk));
+        if (r < 0) {
+            return ESP_FAIL;
+        }
+        if (r == 0) {
+            break;
+        }
+        if (out_file && res->status == 200) {
+            if (fwrite(chunk, 1, (size_t)r, out_file) != (size_t)r) {
+                return ESP_FAIL;
+            }
+        } else if (res->len + (size_t)r < MAX_RESP) {
+            memcpy(s_resp + res->len, chunk, (size_t)r);
+        }
+        res->len += (size_t)r;
+    }
+    if (!out_file || res->status != 200) {
+        s_resp[res->len < MAX_RESP ? res->len : MAX_RESP - 1] = '\0';
+    }
+    return ESP_OK;
+}
+
+static esp_http_client_handle_t openai_client(const char *url)
+{
+    if (!s_oa) {
+        esp_http_client_config_t cfg = {
+            .url = url,
+            .timeout_ms = HTTP_TIMEOUT_MS,
+            .crt_bundle_attach = esp_crt_bundle_attach,
+            .buffer_size = 4096,
+            .buffer_size_tx = 4096,
+            .keep_alive_enable = true,
+        };
+        s_oa = esp_http_client_init(&cfg);
+        if (s_oa) {
+            esp_http_client_set_header(s_oa, "Authorization", "Bearer " OPENAI_API_KEY);
+        }
+    } else {
+        esp_http_client_set_url(s_oa, url);
+    }
+    return s_oa;
+}
+
+/* OpenAI request on the shared keep-alive connection; on a stale connection, reconnect once. */
+static esp_err_t openai_request(const char *url, esp_http_client_method_t method, const uint8_t *body,
+                                size_t body_len, FILE *out_file, http_result_t *res)
+{
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        esp_http_client_handle_t c = openai_client(url);
+        if (!c) {
+            return ESP_ERR_NO_MEM;
+        }
+        if (out_file) {
+            rewind(out_file);
+        }
+        const esp_err_t err = http_exchange(c, method, body ? "application/json" : NULL, body, body_len, out_file, res);
+        if (err == ESP_OK) {
+            s_last_openai = xTaskGetTickCount();
+            if (res->status >= 500) {
+                openai_drop();
+            }
+            return ESP_OK;
+        }
+        openai_drop(); /* stale or broken connection: start fresh */
+    }
+    return ESP_FAIL;
+}
+
+static void openai_warm(void)
+{
+    if (s_oa && (xTaskGetTickCount() - s_last_openai) < pdMS_TO_TICKS(WARM_IDLE_MS)) {
+        return; /* connection is fresh */
+    }
+    openai_drop();
+    http_result_t res = {0};
+    const TickType_t t0 = xTaskGetTickCount();
+    openai_request(OPENAI_WARM_URL, HTTP_METHOD_GET, NULL, 0, NULL, &res);
+    ESP_LOGI(TAG, "pre-warmed OpenAI connection: HTTP %d in %u ms", res.status,
+             (unsigned)((xTaskGetTickCount() - t0) * portTICK_PERIOD_MS));
+}
+
+/* ---------------------------------------------------------------- fish audio (Pip's voice) */
+
+static esp_http_client_handle_t fish_client(const char *url)
+{
+    if (!s_fish) {
+        esp_http_client_config_t cfg = {
+            .url = url,
+            .timeout_ms = HTTP_TIMEOUT_MS,
+            .crt_bundle_attach = esp_crt_bundle_attach,
+            .buffer_size = 4096,
+            .buffer_size_tx = 4096,
+            .keep_alive_enable = true,
+        };
+        s_fish = esp_http_client_init(&cfg);
+        if (s_fish) {
+            esp_http_client_set_header(s_fish, "Authorization", "Bearer " FISH_API_KEY);
+            esp_http_client_set_header(s_fish, "model", "s1");
+        }
+    } else {
+        esp_http_client_set_url(s_fish, url);
+    }
+    return s_fish;
+}
+
+static void fish_drop(void)
+{
+    if (s_fish) {
+        esp_http_client_cleanup(s_fish);
+        s_fish = NULL;
+    }
+}
+
+static esp_err_t fish_request(const char *url, esp_http_client_method_t method, const uint8_t *body, size_t body_len,
+                              FILE *out_file, http_result_t *res)
+{
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        esp_http_client_handle_t c = fish_client(url);
+        if (!c) {
+            return ESP_ERR_NO_MEM;
+        }
+        if (out_file) {
+            rewind(out_file);
+        }
+        const esp_err_t err = http_exchange(c, method, body ? "application/json" : NULL, body, body_len, out_file, res);
+        if (err == ESP_OK) {
+            s_last_fish = xTaskGetTickCount();
+            if (res->status >= 500) {
+                fish_drop();
+            }
+            return ESP_OK;
+        }
+        fish_drop();
+    }
+    return ESP_FAIL;
+}
+
+static void fish_warm(void)
+{
+    if (!FISH_API_KEY[0] || (s_fish && (xTaskGetTickCount() - s_last_fish) < pdMS_TO_TICKS(WARM_IDLE_MS))) {
+        return;
+    }
+    fish_drop();
+    http_result_t res = {0};
+    const TickType_t t0 = xTaskGetTickCount();
+    fish_request(FISH_WARM_URL, HTTP_METHOD_GET, NULL, 0, NULL, &res);
+    ESP_LOGI(TAG, "pre-warmed Fish Audio connection: HTTP %d in %u ms", res.status,
+             (unsigned)((xTaskGetTickCount() - t0) * portTICK_PERIOD_MS));
+}
+
+/* Pip's voice via Fish Audio: raw 16-bit mono PCM at 24 kHz, same as the built-in clips. */
+static esp_err_t fish_tts(const char *text, const char *path)
+{
+    if (!FISH_API_KEY[0]) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    cJSON *body = cJSON_CreateObject();
+    cJSON_AddStringToObject(body, "text", text);
+    cJSON_AddStringToObject(body, "reference_id", FISH_VOICE_ID);
+    cJSON_AddStringToObject(body, "format", "pcm");
+    cJSON_AddNumberToObject(body, "sample_rate", 24000);
+    cJSON_AddStringToObject(body, "latency", "balanced");
+    char *payload = cJSON_PrintUnformatted(body);
+    cJSON_Delete(body);
+    ESP_RETURN_ON_FALSE(payload, ESP_ERR_NO_MEM, TAG, "fish json failed");
+
+    char tmp[40];
+    snprintf(tmp, sizeof(tmp), "%s~", path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) {
+        cJSON_free(payload);
+        return ESP_FAIL;
+    }
+    http_result_t res = {0};
+    const TickType_t t0 = xTaskGetTickCount();
+    const esp_err_t err = fish_request(FISH_TTS_URL, HTTP_METHOD_POST, (const uint8_t *)payload, strlen(payload), f, &res);
+    cJSON_free(payload);
+    fflush(f);
+    const long written = ftell(f);
+    fsync(fileno(f));
+    fclose(f);
+    ESP_LOGI(TAG, "voice (fish): HTTP %d, %ld bytes in %u ms", res.status, written,
+             (unsigned)((xTaskGetTickCount() - t0) * portTICK_PERIOD_MS));
+    if (err != ESP_OK || res.status != 200 || written < 4800) {
+        unlink(tmp);
+        ESP_LOGW(TAG, "fish voice failed: %.200s", res.status == 200 ? "short audio" : (const char *)s_resp);
+        return ESP_FAIL;
+    }
+    unlink(path);
+    return rename(tmp, path) == 0 ? ESP_OK : ESP_FAIL;
+}
+
+/* ---------------------------------------------------------------- openai */
+
+static cJSON *vision_schema(void)
+{
+    cJSON *s = cJSON_CreateObject();
+    cJSON_AddStringToObject(s, "type", "object");
+    cJSON_AddFalseToObject(s, "additionalProperties");
+    const char *req[] = {"name", "category", "fun_fact", "kid_line", "word", "dangerous", "danger_reason"};
+    cJSON_AddItemToObject(s, "required", cJSON_CreateStringArray(req, 7));
+    cJSON *p = cJSON_AddObjectToObject(s, "properties");
+    cJSON_AddStringToObject(cJSON_AddObjectToObject(p, "name"), "type", "string");
+    cJSON_AddStringToObject(cJSON_AddObjectToObject(p, "word"), "type", "string");
+    cJSON_AddStringToObject(cJSON_AddObjectToObject(p, "fun_fact"), "type", "string");
+    cJSON *cat = cJSON_AddObjectToObject(p, "category");
+    cJSON_AddStringToObject(cat, "type", "string");
+    const char *cats[] = {"object", "animal", "plant", "place", "person", "activity", "food", "vehicle"};
+    cJSON_AddItemToObject(cat, "enum", cJSON_CreateStringArray(cats, 8));
+    cJSON_AddStringToObject(cJSON_AddObjectToObject(p, "kid_line"), "type", "string");
+    cJSON_AddStringToObject(cJSON_AddObjectToObject(p, "dangerous"), "type", "boolean");
+    cJSON_AddStringToObject(cJSON_AddObjectToObject(p, "danger_reason"), "type", "string");
+    return s;
+}
+
+static cJSON *openai_vision(const uint8_t *jpeg, size_t jpeg_len)
+{
+    size_t b64_len = 0;
+    mbedtls_base64_encode(NULL, 0, &b64_len, jpeg, jpeg_len);
+    const size_t prefix_len = strlen("data:image/jpeg;base64,");
+    char *data_url = heap_caps_malloc(prefix_len + b64_len + 1, MALLOC_CAP_SPIRAM);
+    if (!data_url) {
+        return NULL;
+    }
+    memcpy(data_url, "data:image/jpeg;base64,", prefix_len);
+    size_t olen = 0;
+    mbedtls_base64_encode((unsigned char *)data_url + prefix_len, b64_len + 1, &olen, jpeg, jpeg_len);
+    data_url[prefix_len + olen] = '\0';
+
+    cJSON *body = cJSON_CreateObject();
+    cJSON_AddStringToObject(body, "model", VISION_MODEL);
+    cJSON_AddStringToObject(body, "reasoning_effort", "none");
+    cJSON *msgs = cJSON_AddArrayToObject(body, "messages");
+    cJSON *sys = cJSON_CreateObject();
+    cJSON_AddStringToObject(sys, "role", "system");
+    cJSON_AddStringToObject(sys, "content", VISION_PROMPT);
+    cJSON_AddItemToArray(msgs, sys);
+    cJSON *user = cJSON_CreateObject();
+    cJSON_AddStringToObject(user, "role", "user");
+    cJSON *content = cJSON_AddArrayToObject(user, "content");
+    cJSON *img = cJSON_CreateObject();
+    cJSON_AddStringToObject(img, "type", "image_url");
+    cJSON *iu = cJSON_AddObjectToObject(img, "image_url");
+    cJSON_AddItemToObject(iu, "url", cJSON_CreateStringReference(data_url));
+    cJSON_AddStringToObject(iu, "detail", "low");
+    cJSON_AddItemToArray(content, img);
+    cJSON_AddItemToArray(msgs, user);
+    cJSON *rf = cJSON_AddObjectToObject(body, "response_format");
+    cJSON_AddStringToObject(rf, "type", "json_schema");
+    cJSON *js = cJSON_AddObjectToObject(rf, "json_schema");
+    cJSON_AddStringToObject(js, "name", "photo");
+    cJSON_AddTrueToObject(js, "strict");
+    cJSON_AddItemToObject(js, "schema", vision_schema());
+
+    char *payload = cJSON_PrintUnformatted(body);
+    cJSON_Delete(body);
+    heap_caps_free(data_url);
+    if (!payload) {
+        return NULL;
+    }
+    http_result_t res = {0};
+    const TickType_t t0 = xTaskGetTickCount();
+    const esp_err_t err =
+        openai_request(OPENAI_CHAT_URL, HTTP_METHOD_POST, (const uint8_t *)payload, strlen(payload), NULL, &res);
+    cJSON_free(payload);
+    ESP_LOGI(TAG, "vision: HTTP %d in %u ms", res.status, (unsigned)((xTaskGetTickCount() - t0) * portTICK_PERIOD_MS));
+    if (err != ESP_OK || res.status != 200) {
+        ESP_LOGW(TAG, "vision failed: %.300s", (const char *)s_resp);
+        return NULL;
+    }
+    cJSON *root = cJSON_Parse((const char *)s_resp);
+    cJSON *out = NULL;
+    if (root) {
+        const cJSON *msg = cJSON_GetObjectItem(cJSON_GetArrayItem(cJSON_GetObjectItem(root, "choices"), 0), "message");
+        const cJSON *text = cJSON_GetObjectItem(msg, "content");
+        if (cJSON_IsString(text)) {
+            out = cJSON_Parse(text->valuestring);
+        }
+        cJSON_Delete(root);
+    }
+    return out;
+}
+
+static esp_err_t openai_tts(const char *text, const char *path)
+{
+    cJSON *body = cJSON_CreateObject();
+    cJSON_AddStringToObject(body, "model", TTS_MODEL);
+    cJSON_AddStringToObject(body, "voice", TTS_VOICE);
+    cJSON_AddStringToObject(body, "input", text);
+    cJSON_AddStringToObject(body, "instructions", TTS_INSTRUCTIONS);
+    cJSON_AddStringToObject(body, "response_format", "pcm");
+    char *payload = cJSON_PrintUnformatted(body);
+    cJSON_Delete(body);
+    ESP_RETURN_ON_FALSE(payload, ESP_ERR_NO_MEM, TAG, "tts json failed");
+
+    char tmp[40];
+    snprintf(tmp, sizeof(tmp), "%s~", path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) {
+        cJSON_free(payload);
+        return ESP_FAIL;
+    }
+    http_result_t res = {0};
+    const TickType_t t0 = xTaskGetTickCount();
+    esp_err_t err =
+        openai_request(OPENAI_TTS_URL, HTTP_METHOD_POST, (const uint8_t *)payload, strlen(payload), f, &res);
+    cJSON_free(payload);
+    fflush(f);
+    const long written = ftell(f);
+    fsync(fileno(f));
+    fclose(f);
+    ESP_LOGI(TAG, "tts: HTTP %d, %ld bytes in %u ms", res.status, written,
+             (unsigned)((xTaskGetTickCount() - t0) * portTICK_PERIOD_MS));
+    if (err != ESP_OK || res.status != 200 || written < 4800) {
+        unlink(tmp);
+        ESP_LOGW(TAG, "tts failed: %.200s", res.status == 200 ? "short audio" : (const char *)s_resp);
+        return ESP_FAIL;
+    }
+    unlink(path);
+    return rename(tmp, path) == 0 ? ESP_OK : ESP_FAIL;
+}
+
+/* ---------------------------------------------------------------- guardrail */
+
+static bool contains_blocked(const char *text)
+{
+    if (!text) {
+        return false;
+    }
+    char low[400];
+    size_t i = 0;
+    for (; text[i] && i < sizeof(low) - 2; ++i) {
+        low[i] = (char)tolower((unsigned char)text[i]);
+    }
+    low[i++] = ' ';
+    low[i] = '\0';
+    for (size_t w = 0; w < sizeof(BLOCKED_WORDS) / sizeof(BLOCKED_WORDS[0]); ++w) {
+        const char *hit = strstr(low, BLOCKED_WORDS[w]);
+        /* whole-word-ish: the match must start at a word boundary */
+        while (hit) {
+            if (hit == low || !isalpha((unsigned char)hit[-1])) {
+                return true;
+            }
+            hit = strstr(hit + 1, BLOCKED_WORDS[w]);
+        }
+    }
+    return false;
+}
+
+static void apply_guardrail(cJSON *res)
+{
+    const char *fields[] = {"name", "fun_fact", "kid_line"};
+    bool bad = false;
+    for (size_t i = 0; i < 3; ++i) {
+        const cJSON *f = cJSON_GetObjectItem(res, fields[i]);
+        bad |= cJSON_IsString(f) && contains_blocked(f->valuestring);
+    }
+    if (!bad) {
+        return;
+    }
+    ESP_LOGW(TAG, "guardrail: replaced an unsafe answer");
+    cJSON_ReplaceItemInObject(res, "name", cJSON_CreateString("Something cool"));
+    cJSON_ReplaceItemInObject(res, "fun_fact", cJSON_CreateString("What a great find!"));
+    cJSON_ReplaceItemInObject(res, "kid_line",
+                              cJSON_CreateString("Wow, what an interesting find! Let's keep exploring. Great job, explorer!"));
+}
+
+/* ---------------------------------------------------------------- pushover */
+
+static void mp_field(char **p, const char *boundary, const char *name, const char *value)
+{
+    *p += sprintf(*p, "--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n", boundary, name, value);
+}
+
+static esp_err_t pushover_alert(const char *title, const char *message, const uint8_t *jpeg, size_t jpeg_len)
+{
+    if (strlen(PUSHOVER_USER_KEY) == 0 || strlen(PUSHOVER_APP_TOKEN) == 0) {
+        ESP_LOGW(TAG, "Pushover keys not set; alert skipped: %s", title);
+        return ESP_ERR_INVALID_STATE;
+    }
+    static const char *boundary = "fyfBoundary7MA4YWxkTrZu0gW";
+    const size_t cap = 4096 + jpeg_len;
+    uint8_t *body = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM);
+    ESP_RETURN_ON_FALSE(body, ESP_ERR_NO_MEM, TAG, "alert alloc failed");
+    char *p = (char *)body;
+    mp_field(&p, boundary, "token", PUSHOVER_APP_TOKEN);
+    mp_field(&p, boundary, "user", PUSHOVER_USER_KEY);
+    mp_field(&p, boundary, "title", title);
+    mp_field(&p, boundary, "message", message);
+    mp_field(&p, boundary, "priority", "2");
+    mp_field(&p, boundary, "retry", "30");
+    mp_field(&p, boundary, "expire", "1800");
+    mp_field(&p, boundary, "sound", "siren");
+    mp_field(&p, boundary, "url", DEMO_MAP_URL);
+    mp_field(&p, boundary, "url_title", "Open location in Google Maps");
+    if (jpeg && jpeg_len > 0) {
+        p += sprintf(p,
+                     "--%s\r\nContent-Disposition: form-data; name=\"attachment\"; filename=\"photo.jpg\"\r\n"
+                     "Content-Type: image/jpeg\r\n\r\n",
+                     boundary);
+        memcpy(p, jpeg, jpeg_len);
+        p += jpeg_len;
+        p += sprintf(p, "\r\n");
+    }
+    p += sprintf(p, "--%s--\r\n", boundary);
+
+    char ctype[80];
+    snprintf(ctype, sizeof(ctype), "multipart/form-data; boundary=%s", boundary);
+    http_result_t res = {0};
+    esp_err_t err = ESP_FAIL;
+    for (int attempt = 0; attempt < 3 && (err != ESP_OK || res.status != 200); ++attempt) {
+        esp_http_client_config_t cfg = {
+            .url = "https://api.pushover.net/1/messages.json",
+            .timeout_ms = HTTP_TIMEOUT_MS,
+            .crt_bundle_attach = esp_crt_bundle_attach,
+            .buffer_size = 4096,
+            .buffer_size_tx = 4096,
+        };
+        esp_http_client_handle_t c = esp_http_client_init(&cfg);
+        if (!c) {
+            break;
+        }
+        err = http_exchange(c, HTTP_METHOD_POST, ctype, body, (size_t)(p - (char *)body), NULL, &res);
+        esp_http_client_cleanup(c);
+        if (err != ESP_OK || res.status != 200) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+    }
+    heap_caps_free(body);
+    ESP_LOGI(TAG, "pushover: HTTP %d %.120s", res.status, (const char *)s_resp);
+    return (err == ESP_OK && res.status == 200) ? ESP_OK : ESP_FAIL;
+}
+
+static void now_string(char *out, size_t n)
+{
+    time_t t = time(NULL);
+    if (t < 1700000000) {
+        strlcpy(out, "", n);
+        return;
+    }
+    struct tm tm;
+    localtime_r(&t, &tm);
+    strftime(out, n, "%d %b %Y, %I:%M %p", &tm);
+}
+
+static void send_sos(void)
+{
+    char when[40], msg[256];
+    now_string(when, sizeof(when));
+    snprintf(msg, sizeof(msg), "Your child pressed the SOS button on their explorer camera.\n%s%s%s", DEMO_LOCATION,
+             when[0] ? "\n" : "", when);
+    size_t jpeg_len = 0;
+    const uint32_t count = photo_store_get_count();
+    if (count == 0 || photo_store_load_jpeg(count - 1, s_jpeg, MAX_JPEG, &jpeg_len) != ESP_OK) {
+        jpeg_len = 0;
+    }
+    pushover_alert("SOS! Your child needs help", msg, s_jpeg, jpeg_len);
+}
+
+/* ---------------------------------------------------------------- worker */
+
+static bool photo_exists(uint32_t serial)
+{
+    char path[32];
+    photo_store_make_path(serial, "jpg", path, sizeof(path));
+    struct stat st;
+    return stat(path, &st) == 0;
+}
+
+/* Phase 1: vision -> result file. */
+static esp_err_t analyse(uint32_t serial)
+{
+    char path[32];
+    photo_store_make_path(serial, "jpg", path, sizeof(path));
+    size_t jpeg_len = 0;
+    ESP_RETURN_ON_ERROR(photo_store_read_file(path, s_jpeg, MAX_JPEG, &jpeg_len), TAG, "load photo failed");
+    ESP_LOGI(TAG, "analysing photo %04u (%u bytes)", (unsigned)serial, (unsigned)jpeg_len);
+
+    cJSON *res = openai_vision(s_jpeg, jpeg_len);
+    ESP_RETURN_ON_FALSE(res, ESP_FAIL, TAG, "vision returned nothing");
+    if (!cJSON_IsString(cJSON_GetObjectItem(res, "name")) || !cJSON_IsString(cJSON_GetObjectItem(res, "kid_line"))) {
+        cJSON_Delete(res);
+        return ESP_FAIL;
+    }
+    apply_guardrail(res);
+    const char *name = cJSON_GetObjectItem(res, "name")->valuestring;
+    const bool dangerous = cJSON_IsTrue(cJSON_GetObjectItem(res, "dangerous"));
+    ESP_LOGI(TAG, "photo %04u = '%s'%s : %s", (unsigned)serial, name, dangerous ? " [DANGER]" : "",
+             cJSON_GetObjectItem(res, "kid_line")->valuestring);
+
+    if (!photo_exists(serial)) { /* "Take Again" deleted it meanwhile */
+        cJSON_Delete(res);
+        return ESP_OK;
+    }
+    char when[40];
+    now_string(when, sizeof(when));
+    cJSON_AddStringToObject(res, "taken", when);
+    cJSON_AddStringToObject(res, "location", DEMO_LOCATION);
+    char *json = cJSON_PrintUnformatted(res);
+    photo_store_make_path(serial, "jsn", path, sizeof(path));
+    esp_err_t err = json ? photo_store_write_file(path, json, strlen(json)) : ESP_ERR_NO_MEM;
+    cJSON_free(json);
+    if (err == ESP_OK) {
+        store_result(serial); /* the name shows on screen right now */
+    }
+    if (err == ESP_OK && dangerous) {
+        const TickType_t now = xTaskGetTickCount();
+        if (s_last_alert == 0 || (now - s_last_alert) * portTICK_PERIOD_MS > ALERT_COOLDOWN_MS) {
+            s_last_alert = now;
+            const cJSON *reason = cJSON_GetObjectItem(res, "danger_reason");
+            char msg[320];
+            snprintf(msg, sizeof(msg), "Your child photographed something dangerous: %s. %s\n%s", name,
+                     cJSON_IsString(reason) ? reason->valuestring : "", DEMO_LOCATION);
+            pushover_alert("Danger spotted by your child", msg, s_jpeg, jpeg_len);
+        }
+    }
+    cJSON_Delete(res);
+    return err;
+}
+
+/* Phase 2: kid_line -> voice file. */
+static esp_err_t speak(uint32_t serial)
+{
+    ai_result_t r;
+    char line[300] = {0};
+    if (!read_result_json(serial, &r, line, sizeof(line)) || !line[0]) {
+        return ESP_FAIL;
+    }
+    char path[32];
+    photo_store_make_path(serial, "pcm", path, sizeof(path));
+    struct stat st;
+    if (stat(path, &st) != 0 || st.st_size == 0) {
+        char full[400];
+        if (r.word[0]) {
+            snprintf(full, sizeof(full), "%s Say it with me: %s!", line, r.word);
+        } else {
+            strlcpy(full, line, sizeof(full));
+        }
+        if (fish_tts(full, path) != ESP_OK) {
+            ESP_LOGW(TAG, "falling back to OpenAI voice");
+            ESP_RETURN_ON_ERROR(openai_tts(full, path), TAG, "voice failed");
+        }
+        store_result(serial); /* the answer can play now; the retry clip follows */
+        if (s_waiting_tap == serial) {
+            s_waiting_tap = 0;
+            audio_play_file(path);
+        }
+    }
+    if (r.word[0]) {
+        char say_path[32], say[80];
+        photo_store_make_path(serial, "say", say_path, sizeof(say_path));
+        snprintf(say, sizeof(say), "Say it with me: %s!", r.word);
+        if (fish_tts(say, say_path) != ESP_OK && openai_tts(say, say_path) != ESP_OK) {
+            ESP_LOGW(TAG, "retry clip failed (lesson will reuse the full answer)");
+        }
+    }
+    if (!photo_exists(serial)) {
+        unlink(path);
+        return ESP_OK;
+    }
+    store_result(serial);
+    return ESP_OK;
+}
+
+static volatile uint32_t s_say_request;
+
+void ai_worker_ensure_say(uint32_t serial)
+{
+    s_say_request = serial;
+    if (s_task) {
+        xTaskNotifyGive(s_task);
+    }
+}
+
+/* Generate NNNN.say for a photo that doesn't have it yet (older photos opened in My finds). */
+static void run_say_request(void)
+{
+    const uint32_t serial = s_say_request;
+    s_say_request = 0;
+    ai_result_t r;
+    if (!serial || !read_result_json(serial, &r, NULL, 0) || !r.word[0] || r.has_say) {
+        return;
+    }
+    char path[32], say[80];
+    photo_store_make_path(serial, "say", path, sizeof(path));
+    snprintf(say, sizeof(say), "Say it with me: %s!", r.word);
+    if (fish_tts(say, path) == ESP_OK || openai_tts(say, path) == ESP_OK) {
+        store_result(serial);
+        ESP_LOGI(TAG, "say clip ready for %04u (%s)", (unsigned)serial, r.word);
+    }
+}
+
+/* ---------------------------------------------------------------- pronunciation check */
+
+static volatile attempt_state_t s_attempt = ATTEMPT_IDLE;
+static volatile bool s_attempt_requested;
+static const int16_t *s_attempt_pcm;
+static size_t s_attempt_samples;
+static char s_attempt_word[32];
+static char s_attempt_heard[48];
+
+void ai_worker_attempt_heard(char *out, size_t n)
+{
+    strlcpy(out, s_attempt_heard, n);
+}
+
+void ai_worker_check_attempt(const int16_t *pcm, size_t samples, const char *target_word)
+{
+    s_attempt_heard[0] = '\0';
+    s_attempt_pcm = pcm;
+    s_attempt_samples = samples;
+    strlcpy(s_attempt_word, target_word ? target_word : "", sizeof(s_attempt_word));
+    s_attempt = ATTEMPT_PENDING;
+    s_attempt_requested = true;
+    if (s_task) {
+        xTaskNotifyGive(s_task);
+    }
+}
+
+attempt_state_t ai_worker_attempt_result(void)
+{
+    return s_attempt;
+}
+
+/* Lowercase letters only, and spell sounds the way kids say them ("ph" -> "f"). */
+static void sound_key(const char *in, char *out, size_t n)
+{
+    size_t j = 0;
+    for (size_t i = 0; in[i] && j + 1 < n; ++i) {
+        char c = (char)tolower((unsigned char)in[i]);
+        if (c == 'p' && tolower((unsigned char)in[i + 1]) == 'h') {
+            out[j++] = 'f';
+            ++i;
+        } else if (c >= 'a' && c <= 'z') {
+            if (c == 'c' || c == 'q') {
+                c = 'k';
+            }
+            if (j == 0 || out[j - 1] != c) { /* collapse doubled letters */
+                out[j++] = c;
+            }
+        }
+    }
+    out[j] = '\0';
+}
+
+static int edit_distance(const char *a, const char *b)
+{
+    const size_t la = strlen(a), lb = strlen(b);
+    if (la > 40 || lb > 40) {
+        return 99;
+    }
+    int prev[41], cur[41];
+    for (size_t j = 0; j <= lb; ++j) {
+        prev[j] = (int)j;
+    }
+    for (size_t i = 1; i <= la; ++i) {
+        cur[0] = (int)i;
+        for (size_t j = 1; j <= lb; ++j) {
+            const int sub = prev[j - 1] + (a[i - 1] != b[j - 1]);
+            const int del = prev[j] + 1, ins = cur[j - 1] + 1;
+            cur[j] = sub < del ? (sub < ins ? sub : ins) : (del < ins ? del : ins);
+        }
+        memcpy(prev, cur, sizeof(int) * (lb + 1));
+    }
+    return prev[lb];
+}
+
+/* Kid-lenient: right if any spoken word (or the whole phrase) sounds close to the target. */
+static bool sounds_right(const char *heard, const char *target)
+{
+    char t[48], h[160];
+    sound_key(target, t, sizeof(t));
+    sound_key(heard, h, sizeof(h));
+    if (!t[0]) {
+        return true;
+    }
+    if (strstr(h, t)) {
+        return true;
+    }
+    const int tl = (int)strlen(t);
+    const int allowed = tl <= 4 ? 1 : tl <= 7 ? 2 : 3;
+    /* compare against every substring window of the target's length (+-1) */
+    const int hl = (int)strlen(h);
+    for (int len = tl - 1; len <= tl + 1; ++len) {
+        for (int start = 0; len > 0 && start + len <= hl; ++start) {
+            char win[48];
+            if (len >= (int)sizeof(win)) {
+                continue;
+            }
+            memcpy(win, h + start, (size_t)len);
+            win[len] = '\0';
+            if (edit_distance(win, t) <= allowed) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static void run_attempt(void)
+{
+    s_attempt_requested = false;
+    const size_t pcm_bytes = s_attempt_samples * 2;
+    static const char *boundary = "fyfAttemptB0undary";
+    char prompt[96];
+    snprintf(prompt, sizeof(prompt), "A young child repeating one word: %s", s_attempt_word);
+    char head[600];
+    int hl = snprintf(head, sizeof(head),
+                      "--%s\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpt-4o-mini-transcribe\r\n"
+                      "--%s\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nen\r\n"
+                      "--%s\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n%s\r\n"
+                      "--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"say.wav\"\r\n"
+                      "Content-Type: audio/wav\r\n\r\n",
+                      boundary, boundary, boundary, prompt, boundary);
+    char tail[64];
+    const int tl = snprintf(tail, sizeof(tail), "\r\n--%s--\r\n", boundary);
+    const size_t total = (size_t)hl + 44 + pcm_bytes + (size_t)tl;
+    uint8_t *body = heap_caps_malloc(total, MALLOC_CAP_SPIRAM);
+    if (!body) {
+        s_attempt = ATTEMPT_CORRECT; /* never block the child on our errors */
+        return;
+    }
+    memcpy(body, head, (size_t)hl);
+    uint8_t *w = body + hl;
+    const uint32_t rate = 24000, byte_rate = rate * 2, data_len = (uint32_t)pcm_bytes, riff_len = 36 + data_len;
+    memcpy(w, "RIFF", 4); memcpy(w + 4, &riff_len, 4); memcpy(w + 8, "WAVEfmt ", 8);
+    const uint32_t fmt_len = 16; const uint16_t pcm_fmt = 1, ch = 1, align = 2, bits = 16;
+    memcpy(w + 16, &fmt_len, 4); memcpy(w + 20, &pcm_fmt, 2); memcpy(w + 22, &ch, 2);
+    memcpy(w + 24, &rate, 4); memcpy(w + 28, &byte_rate, 4); memcpy(w + 32, &align, 2); memcpy(w + 34, &bits, 2);
+    memcpy(w + 36, "data", 4); memcpy(w + 40, &data_len, 4);
+    memcpy(w + 44, s_attempt_pcm, pcm_bytes);
+    memcpy(w + 44 + pcm_bytes, tail, (size_t)tl);
+
+    char ctype[64];
+    snprintf(ctype, sizeof(ctype), "multipart/form-data; boundary=%s", boundary);
+    http_result_t res = {0};
+    const TickType_t t0 = xTaskGetTickCount();
+    esp_err_t err = ESP_FAIL;
+    for (int attempt = 0; attempt < 2 && err != ESP_OK; ++attempt) {
+        esp_http_client_handle_t c = openai_client("https://api.openai.com/v1/audio/transcriptions");
+        if (!c) {
+            break;
+        }
+        err = http_exchange(c, HTTP_METHOD_POST, ctype, body, total, NULL, &res);
+        if (err != ESP_OK) {
+            openai_drop();
+        } else {
+            s_last_openai = xTaskGetTickCount();
+        }
+    }
+    heap_caps_free(body);
+    if (err != ESP_OK || res.status != 200) {
+        ESP_LOGW(TAG, "transcribe failed (HTTP %d) -> counting as correct", res.status);
+        s_attempt = ATTEMPT_CORRECT;
+        return;
+    }
+    cJSON *root = cJSON_Parse((const char *)s_resp);
+    const cJSON *text = cJSON_GetObjectItem(root, "text");
+    const char *heard = cJSON_IsString(text) ? text->valuestring : "";
+    const bool ok = sounds_right(heard, s_attempt_word);
+    strlcpy(s_attempt_heard, heard, sizeof(s_attempt_heard));
+    ESP_LOGI(TAG, "attempt: target='%s' heard='%s' -> %s (%u ms)", s_attempt_word, heard, ok ? "CORRECT" : "WRONG",
+             (unsigned)((xTaskGetTickCount() - t0) * portTICK_PERIOD_MS));
+    cJSON_Delete(root);
+    s_attempt = ok ? ATTEMPT_CORRECT : ATTEMPT_WRONG;
+}
+
+/* Newest waiting photo first: the one the child just took matters most. */
+static bool next_job(uint32_t *serial, bool *need_vision)
+{
+    const TickType_t now = xTaskGetTickCount();
+    const int count = (int)photo_store_get_count();
+    bool found = false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (int i = count - 1; i >= 0 && !found; --i) {
+        const uint32_t s = photo_store_get_serial((uint32_t)i);
+        entry_t *e = find_locked(s, true);
+        if (!e) {
+            break;
+        }
+        const bool vision = e->result.state == AI_STATE_PENDING;
+        const bool voice = !vision && !e->result.has_voice;
+        if ((vision || voice) && (e->retry_at == 0 || (int32_t)(now - e->retry_at) >= 0)) {
+            *serial = s;
+            *need_vision = vision;
+            found = true;
+        }
+    }
+    xSemaphoreGive(s_lock);
+    return found;
+}
+
+static void note_failure(uint32_t serial)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    entry_t *e = find_locked(serial, false);
+    if (e) {
+        e->failures = e->failures < 8 ? e->failures + 1 : 8;
+        uint32_t delay = RETRY_BASE_MS << (e->failures - 1);
+        e->retry_at = xTaskGetTickCount() + pdMS_TO_TICKS(delay > RETRY_MAX_MS ? RETRY_MAX_MS : delay);
+    }
+    xSemaphoreGive(s_lock);
+}
+
+static void worker_task(void *arg)
+{
+    (void)arg;
+    while (true) {
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
+        if (!s_wifi_up) {
+            continue;
+        }
+        if (s_sos_pending) {
+            s_sos_pending = false;
+            send_sos();
+        }
+        if (s_attempt_requested) { /* the child is waiting: highest priority */
+            run_attempt();
+        }
+        if (s_say_request) {
+            run_say_request();
+        }
+        uint32_t serial = 0;
+        bool vision = false;
+        bool worked = false;
+        while (s_wifi_up && next_job(&serial, &vision)) {
+            if (s_attempt_requested) {
+                run_attempt();
+            }
+            worked = true;
+            const esp_err_t err = vision ? analyse(serial) : speak(serial);
+            if (err == ESP_OK && vision) {
+                if (speak(serial) != ESP_OK) { /* voice right away on the warm connection */
+                    note_failure(serial);
+                }
+            } else if (err != ESP_OK) {
+                ESP_LOGW(TAG, "photo %04u %s failed, will retry", (unsigned)serial, vision ? "vision" : "voice");
+                note_failure(serial);
+            }
+            if (s_sos_pending) {
+                s_sos_pending = false;
+                send_sos();
+            }
+        }
+        if (!worked && s_warm_requested) {
+            s_warm_requested = false;
+            openai_warm();
+            fish_warm();
+        }
+    }
+}
+
+esp_err_t ai_worker_start(void)
+{
+    s_lock = xSemaphoreCreateMutex();
+    s_jpeg = heap_caps_malloc(MAX_JPEG, MALLOC_CAP_SPIRAM);
+    s_resp = heap_caps_malloc(MAX_RESP, MALLOC_CAP_SPIRAM);
+    ESP_RETURN_ON_FALSE(s_lock && s_jpeg && s_resp, ESP_ERR_NO_MEM, TAG, "alloc failed");
+
+    const uint32_t count = photo_store_get_count();
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t serial = photo_store_get_serial(i);
+        entry_t *e = find_locked(serial, true);
+        if (e) {
+            read_result_json(serial, &e->result, NULL, 0);
+        }
+    }
+    ESP_LOGI(TAG, "%u photos known", (unsigned)count);
+
+    ESP_RETURN_ON_FALSE(xTaskCreatePinnedToCore(worker_task, "ai_worker", 12288, NULL, 4, &s_task, 1) == pdPASS,
+                        ESP_ERR_NO_MEM, TAG, "worker task failed");
+    const esp_err_t err = wifi_start();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Wi-Fi not started: %s", esp_err_to_name(err));
+    }
+    return ESP_OK;
+}

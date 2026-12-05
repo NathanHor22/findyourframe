@@ -1,0 +1,7 @@
+## Overrides espressif/esp_video with the ESP-Claw fork. Stock esp_video 2.6.0 starts the
+## SC101IOT stream on the ESP32-S31 but never delivers a frame (VIDIOC_DQBUF timeout).
+## See esp-mosaico/esp-mosaico-bsp#47.
+dependencies:
+  tda-2030/claw_video:
+    version: ^2.1
+    public: true
