@@ -1,0 +1,10 @@
+{
+  "name": "findyourframe-cloud",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --local",
+    "deploy": "wrangler deploy",
+    "test": "node test.mjs"
+  }
+}

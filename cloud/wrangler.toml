@@ -1,0 +1,11 @@
+name = "findyourframe-cloud"
+main = "src/index.ts"
+compatibility_date = "2025-12-01"
+workers_dev = true
+
+# account_id comes from the CLOUDFLARE_ACCOUNT_ID env var (never committed).
+# Secrets: DEVICE_TOKEN, VIEW_KEY (wrangler secret put; locally via .dev.vars).
+
+[[r2_buckets]]
+binding = "MEDIA"
+bucket_name = "findyourframe-media"
