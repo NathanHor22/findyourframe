@@ -94,6 +94,24 @@ esp_err_t photo_store_init(void)
 
     uint64_t total = 0, free_bytes = 0;
     esp_vfs_fat_info(PHOTO_MOUNT, &total, &free_bytes);
+    struct stat fmt_st;
+    const bool formatted_v2 = stat(PHOTO_MOUNT "/fmt2.txt", &fmt_st) == 0;
+    if (!formatted_v2 || (s_count == 0 && total > 0 && free_bytes < total / 10)) {
+        /* One-time wipe of the store damaged when it filled up (approved), or nearly full with nothing
+         * readable: start fresh. New finds are backed up to Cloudflare, so it won't fill up again. */
+        ESP_LOGW(TAG, "Reformatting photo store (%u KB free, %u photos)", (unsigned)(free_bytes / 1024),
+                 (unsigned)s_count);
+        ESP_RETURN_ON_ERROR(esp_vfs_fat_spiflash_format_rw_wl(PHOTO_MOUNT, PHOTO_PARTITION), TAG,
+                            "reformat photo partition failed");
+        s_next_serial = 1;
+        s_count = 0;
+        FILE *m = fopen(PHOTO_MOUNT "/fmt2.txt", "wb");
+        if (m) {
+            fputs("1", m);
+            fclose(m);
+        }
+        esp_vfs_fat_info(PHOTO_MOUNT, &total, &free_bytes);
+    }
     ESP_LOGI(TAG, "Photo store ready: %u photos, %u KB free of %u KB",
              (unsigned)s_count, (unsigned)(free_bytes / 1024), (unsigned)(total / 1024));
     return ESP_OK;
@@ -222,7 +240,7 @@ esp_err_t photo_store_delete(uint32_t index)
         return ESP_ERR_INVALID_ARG;
     }
     const uint32_t serial = s_serials[index];
-    static const char *exts[] = {"jpg", "jsn", "pcm", "thb"};
+    static const char *exts[] = {"jpg", "jsn", "pcm", "thb", "say", "bon", "bsy", "cld"};
     for (size_t i = 0; i < sizeof(exts) / sizeof(exts[0]); ++i) {
         char path[32];
         photo_store_make_path(serial, exts[i], path, sizeof(path));

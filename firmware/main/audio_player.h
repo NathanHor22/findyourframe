@@ -28,6 +28,8 @@ typedef enum {
     CLIP_TRYAGAIN,
     CLIP_GOODTRY,
     CLIP_NOHEARD,
+    CLIP_GREAT_MS, /* "Wah, pandai! Great job!" */
+    CLIP_GREAT_ZH, /* "很棒! Great job!" */
     CLIP_COUNT,
 } audio_clip_t;
 
@@ -35,6 +37,9 @@ esp_err_t audio_player_init(void);
 
 /* Play a built-in voice line. Interrupts whatever is playing. */
 void audio_play_clip(audio_clip_t clip);
+
+/* Raw PCM of a built-in clip (self-test). */
+bool audio_clip_pcm(audio_clip_t clip, const int16_t **pcm, size_t *bytes);
 
 /* Play a random "Nice photo!" variant. */
 void audio_play_nice(void);
