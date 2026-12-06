@@ -202,20 +202,23 @@ static bool lock(void)
 
 /* ------------------------------------------------------------ init */
 
-static const lv_font_t *load_font(const uint8_t *start, const uint8_t *end, int px, const lv_font_t *fallback)
+/* with_cjk: only the lesson-bar size needs Chinese (one font instance keeps RAM use low). */
+static const lv_font_t *load_font(const uint8_t *start, const uint8_t *end, int px, const lv_font_t *fallback,
+                                  bool with_cjk)
 {
     lv_font_t *f = lv_tiny_ttf_create_data(start, (size_t)(end - start), px);
     if (!f) {
         ESP_LOGW(TAG, "Nunito %dpx failed, using built-in font", px);
         return fallback;
     }
-    /* Chinese characters / pinyin tones first, then built-in arrows and symbols. */
-    lv_font_t *cjk = lv_tiny_ttf_create_data(cjk_700_ttf_start, (size_t)(cjk_700_ttf_end - cjk_700_ttf_start), px);
-    if (cjk) {
-        cjk->fallback = &lv_font_montserrat_28;
-        f->fallback = cjk;
-    } else {
-        f->fallback = &lv_font_montserrat_28;
+    f->fallback = &lv_font_montserrat_28; /* arrows / symbols */
+    if (with_cjk) {
+        lv_font_t *cjk =
+            lv_tiny_ttf_create_data(cjk_700_ttf_start, (size_t)(cjk_700_ttf_end - cjk_700_ttf_start), px);
+        if (cjk) {
+            cjk->fallback = &lv_font_montserrat_28;
+            f->fallback = cjk; /* Chinese characters / pinyin tones, then symbols */
+        }
     }
     return f;
 }
@@ -240,13 +243,13 @@ void fyf_ui_show_sos(void)
         return;
     }
     lv_obj_t *scr = new_screen(C_CORAL);
-    lv_obj_t *t = text(scr, "SOS sent!", f_title, C_WHITE);
+    lv_obj_t *t = text(scr, "SOS", f_title, C_WHITE);
     lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 70);
     lv_obj_t *ring = box(scr, (SCR_W - 150) / 2, 140, 150, 150, C_WHITE, LV_RADIUS_CIRCLE);
     lv_obj_t *bell = text(ring, LV_SYMBOL_BELL, &lv_font_montserrat_36, C_CORAL);
     lv_obj_set_style_transform_scale(bell, 512, 0);
     lv_obj_center(bell);
-    lv_obj_t *b = text(scr, "Your grown-up is coming.\nStay where you are!", f_med, C_WHITE);
+    lv_obj_t *b = text(scr, "Calling your grown-up.\nStay where you are!", f_med, C_WHITE);
     lv_obj_align(b, LV_ALIGN_TOP_MID, 0, 296);
     button(scr, 28, 392, 424, 72, C_WHITE, 36, "I'm OK", f_big, C_CORAL, UI_CMD_BACK);
     lv_obj_t *status = text(scr, "Sending to your grown-up's phone...", f_body, C_WHITE);
@@ -277,10 +280,10 @@ esp_err_t fyf_ui_init(uint16_t *preview_buffer, int width, int height, QueueHand
     if (!lock()) {
         return ESP_ERR_INVALID_STATE;
     }
-    f_title = load_font(nunito_800_ttf_start, nunito_800_ttf_end, 46, &lv_font_montserrat_36);
-    f_big = load_font(nunito_800_ttf_start, nunito_800_ttf_end, 38, &lv_font_montserrat_36);
-    f_med = load_font(nunito_800_ttf_start, nunito_800_ttf_end, 30, &lv_font_montserrat_28);
-    f_body = load_font(nunito_700_ttf_start, nunito_700_ttf_end, 24, &lv_font_montserrat_20);
+    f_title = load_font(nunito_800_ttf_start, nunito_800_ttf_end, 46, &lv_font_montserrat_36, false);
+    f_big = load_font(nunito_800_ttf_start, nunito_800_ttf_end, 38, &lv_font_montserrat_36, false);
+    f_med = load_font(nunito_800_ttf_start, nunito_800_ttf_end, 30, &lv_font_montserrat_28, true);
+    f_body = load_font(nunito_700_ttf_start, nunito_700_ttf_end, 24, &lv_font_montserrat_20, false);
     for (lv_indev_t *in = lv_indev_get_next(NULL); in; in = lv_indev_get_next(in)) {
         if (lv_indev_get_type(in) == LV_INDEV_TYPE_POINTER) {
             lv_indev_add_event_cb(in, triple_tap_cb, LV_EVENT_PRESSED, NULL);
@@ -438,7 +441,8 @@ void fyf_ui_show_camera(void)
     lv_obj_set_pos(canvas, 0, 0);
     lv_canvas_set_buffer(canvas, s_preview_buf, s_preview_w, s_preview_h, LV_COLOR_FORMAT_RGB565);
     lv_obj_add_flag(canvas, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(canvas, cmd_event_cb, LV_EVENT_CLICKED, (void *)(intptr_t)UI_CMD_CAPTURE);
+    lv_obj_add_event_cb(canvas, cmd_event_cb, LV_EVENT_SHORT_CLICKED, (void *)(intptr_t)UI_CMD_CAPTURE);
+    lv_obj_add_event_cb(canvas, cmd_event_cb, LV_EVENT_LONG_PRESSED, (void *)(intptr_t)UI_CMD_DEMO_DANGER);
 
     corner(scr, 44, 44, +1, +1);
     corner(scr, SCR_W - 44, 44, -1, +1);
@@ -567,30 +571,28 @@ void fyf_ui_lesson_heard(lesson_ui_t phase, const char *word, const char *heard)
         char buf[64];
         uint32_t bg = C_YELLOW, fg = C_INK;
         switch (phase) {
-        case LESSON_LISTEN:
-            snprintf(buf, sizeof(buf), "Say: %s", word ? word : "");
+        case LESSON_LISTEN: /* just the word, big: the voice does the teaching */
+            snprintf(buf, sizeof(buf), "%s", word ? word : "");
             break;
         case LESSON_CHECKING:
-            snprintf(buf, sizeof(buf), "Listening...");
+            snprintf(buf, sizeof(buf), "%s", word ? word : "");
             bg = C_TRACK;
             break;
         case LESSON_GREAT:
-            snprintf(buf, sizeof(buf), LV_SYMBOL_OK " Great job!%s%s%s", heard ? " (" : "", heard ? heard : "",
-                     heard ? ")" : "");
+            snprintf(buf, sizeof(buf), LV_SYMBOL_OK " Great job!");
             bg = C_GREEN;
             fg = C_WHITE;
             break;
         case LESSON_AGAIN:
-            snprintf(buf, sizeof(buf), "Try again!%s%s%s", heard ? " (heard: " : "", heard ? heard : "",
-                     heard ? ")" : "");
+            snprintf(buf, sizeof(buf), "Try again!");
             bg = C_BLUE;
             break;
         case LESSON_THINKING:
-            snprintf(buf, sizeof(buf), "Hmm, let me look...");
+            snprintf(buf, sizeof(buf), "...");
             bg = C_TRACK;
             break;
         case LESSON_TALKING:
-            snprintf(buf, sizeof(buf), "Listen to Pip!");
+            snprintf(buf, sizeof(buf), "%s", word && word[0] ? word : "...");
             bg = C_BLUE;
             break;
         default:

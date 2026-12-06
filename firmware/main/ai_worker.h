@@ -24,6 +24,7 @@ typedef struct {
     char word_zh[32];  /* simplified Chinese, e.g. "瓶子" */
     char word_py[48];  /* pinyin with tones, e.g. "píngzi" */
     bool has_bonus;    /* bonus-round clips (.bon intro + .bsy retry) are ready */
+    bool in_cloud;     /* saved to Cloudflare: voice can be downloaded instead of regenerated */
 } ai_result_t;
 
 /* Bonus language for a photo: alternates Malay / Mandarin from one photo to the next. */
@@ -36,11 +37,15 @@ static inline lesson_lang_t ai_bonus_lang(uint32_t serial)
 /* Make sure the "Say it with me: <word>!" clip exists for this photo (generates it in the background). */
 void ai_worker_ensure_say(uint32_t serial);
 
+/* Self-test: make NNNN.wrd, Pip saying only the target word. */
+void ai_worker_prepare_test_word(uint32_t serial);
+
 typedef enum {
     ATTEMPT_IDLE = 0,
     ATTEMPT_PENDING,
     ATTEMPT_CORRECT,
     ATTEMPT_WRONG,
+    ATTEMPT_ERROR, /* couldn't judge: end the round with a neutral "Good try" */
 } attempt_state_t;
 
 /* Check the child's spoken attempt (24 kHz mono PCM, buffer must stay valid until the result arrives).

@@ -24,6 +24,7 @@ typedef enum {
     UI_CMD_BTN_ORANGE, /* orange (AI) button short press */
     UI_CMD_BTN_SOS,    /* orange (AI) button held 3 s */
     UI_CMD_VOLUME,     /* home: volume button (cycles quiet / loud / max) */
+    UI_CMD_DEMO_DANGER, /* camera view long-pressed: use the demo knife photo */
 } ui_cmd_type_t;
 
 typedef struct {

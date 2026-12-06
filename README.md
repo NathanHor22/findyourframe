@@ -23,8 +23,14 @@ in a Pokédex-style **My finds** gallery, and parents get a **phone alarm** for 
    - **Mandarin**: *"Now in Chinese! Bottle in Chinese is 瓶子…"*. The screen shows **瓶子 píngzi** → *"很棒!"*
 4. After 3 tries it always ends kindly (*"Good try! You're a super explorer!"*).
 
-English is checked with speech-to-text and a lenient sound-alike match. Malay and Mandarin are checked by an
-**audio-aware AI judge** that hears the attempt and knows the target word (9/10 in testing, tolerant of accents).
+Every attempt is checked by an **audio-aware AI judge** that hears the recording and knows the target word:
+- **English is strict about rhymes**: "fall" for *stall*, "night" for *light* or "bone" for *phone* gets "Try again!",
+  but child pronunciation and accents are fine (16/17 correct in testing, including every rhyming wrong word).
+- **Malay and Mandarin are gentler**, since they're bonus words in a second language.
+- If the check fails or times out, Pip says *"Hmm, I didn't hear you. Try again!"*. It never gives a free "Great job!".
+
+The screen stays simple: the bar shows only the word (**bottle**, then **botol** or **瓶子 píngzi**) and
+"✓ Great job!" / "Try again!". The voice does the teaching.
 
 ### 🗂️ My finds
 - A grid of photo cards with names (*"Thinking…"* while the AI works).
@@ -43,6 +49,15 @@ English is checked with speech-to-text and a lenient sound-alike match. Malay an
 - **Danger photos** (knife, scissors, fire, open water close up, road, socket, medicine…): Pip says *"Careful!
   Stay away and ask a grown-up"* instead of praise, and the parent's phone gets *"Danger spotted by your child"*
   with the photo (at most one per minute).
+- **Demo without a real knife:** on the camera screen, **long-press** the preview (about 1 s) to use a built-in knife
+  photo. The full danger flow runs for real.
+
+### ☁️ Cloudflare storage & parent gallery
+- Every find (photo, thumbnail, result, voice clips) is uploaded to **Cloudflare R2** through the findyourframe Worker.
+- The board keeps photos, thumbnails and results. When space runs low it deletes the **voice clips of the oldest finds,
+  only once they're safely in the cloud**, and downloads them again when a find is opened (no voice credits used).
+- A private, kid-friendly **web gallery** (`/view/<device>?k=<view key>`) shows every find: photo, name, fun fact,
+  word, and a red "Careful!" badge for danger.
 
 ### 🛡️ Guardrails
 - Prompt rules: kind and positive only. Pip never comments on race, skin colour, religion, body, weight or looks,
@@ -57,6 +72,7 @@ English is checked with speech-to-text and a lenient sound-alike match. Malay an
 | ⏻ Right button | Power |
 | 👆 Triple-tap screen | SOS |
 | 🔊 Speaker button (Home) | Volume: quiet / loud / max |
+| ✋ Long-press camera view | Demo danger photo (knife) |
 
 ## How it works
 
@@ -64,10 +80,9 @@ English is checked with speech-to-text and a lenient sound-alike match. Malay an
 ESP-Mosaico (ESP32-S31, camera, mic, speaker, 480×480 touch screen)
   ├─► OpenAI gpt-5.6-terra          vision → name, fun fact, kid line, word in EN/BM/ZH, danger flag
   ├─► Fish Audio ("Cute Child")     Pip's voice (OpenAI TTS as automatic fallback)
-  ├─► OpenAI gpt-4o-mini-transcribe English word check
-  ├─► OpenAI gpt-audio              BM / Mandarin pronunciation judge
+  ├─► OpenAI gpt-audio              pronunciation judge (English strict, BM / Mandarin gentle)
   ├─► ntfy.sh                       SOS + danger alarm on the parent's phone
-  └─► Cloudflare Worker + R2        cloud storage for finds (backend built, device sync next)
+  └─► Cloudflare Worker + R2        every find backed up; voice clips downloaded on demand
 ```
 
 - Built-in voice lines ("Nice photo!", quests, beeps, praise) are stored on the device, so they play instantly.
@@ -99,12 +114,25 @@ The firmware is an ESP-Mosaico "Vibe" application and expects to live inside the
    #define FISH_API_KEY   "..."
    #define FISH_VOICE_ID  "88aef4a31fd94aaa874c32252245b43f"
    #define NTFY_TOPIC     "fyf-sos-<long-random-name>"   /* subscribe to this in the ntfy app */
+   #define FYF_CLOUD_URL  "https://<your-worker>.workers.dev"
+   #define FYF_CLOUD_TOKEN "<DEVICE_TOKEN secret of the Worker>"
    ```
 5. Save your Wi-Fi in Vibe Mode on the board (2.4 GHz only), then:
    `python mosaico.py iris system-update --project projects/findyourframe`
 
 If an update fails with device error `0x101`, hold the orange button while switching the board on to enter
 Vibe Mode, then run the update again.
+
+### Self-test (proves the core loop on the board, from the PC)
+The firmware exposes an ESP-Iris RPC (service `18009`, method `1`):
+```sh
+python mosaico.py iris rpc 18009 1 --payload inject:wrong,right --project projects/findyourframe
+python mosaico.py iris rpc 18009 1 --payload shoot     # real photo → AI → voice → word game
+python mosaico.py iris rpc 18009 1 --payload status    # e.g. trace=ALwLc… (A answer, L listen, w wrong, c correct)
+python mosaico.py iris rpc 18009 1 --payload danger    # demo knife photo → danger alert
+```
+`inject` replaces the microphone for the next attempts: `wrong` is a different phrase, and `right` is Pip saying only
+the target word.
 
 ### Parent phone setup (ntfy)
 1. Install **ntfy** (Android/iOS) and subscribe to your `NTFY_TOPIC` on ntfy.sh, with instant delivery on.
@@ -125,11 +153,11 @@ screen draws once Wi-Fi is up. Software AES and PSRAM Wi-Fi buffers keep interna
 camera and TLS.
 
 ## Cloud backend
-See [`cloud/README.md`](cloud/README.md). Deploying needs a Cloudflare API token with **Workers Scripts:
-Edit** and **Workers R2 Storage: Edit**, plus your account id.
+See [`cloud/README.md`](cloud/README.md). Deploying needs **R2 enabled** on the account and an API token with
+**Workers Scripts: Edit**, **Workers R2 Storage: Edit** and **Account Settings: Read**, plus your account id.
+Then set the Worker secrets `DEVICE_TOKEN` and `VIEW_KEY` with `wrangler secret put`.
 
 ## Roadmap
-- Device → Cloudflare sync (every photo, result and voice stored in R2), with the parent gallery live
 - Real location (GPS / phone) instead of the fixed demo location
 - On-device face detection for an instant "I see someone!"
 - "Talk to Pip": two-way voice conversation

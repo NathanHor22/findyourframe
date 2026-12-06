@@ -188,6 +188,16 @@ static void submit(play_req_t req)
     }
 }
 
+bool audio_clip_pcm(audio_clip_t clip, const int16_t **pcm, size_t *bytes)
+{
+    if (clip >= CLIP_COUNT || !s_clips[clip].start) {
+        return false;
+    }
+    *pcm = (const int16_t *)s_clips[clip].start;
+    *bytes = (size_t)(s_clips[clip].end - s_clips[clip].start);
+    return true;
+}
+
 void audio_play_clip(audio_clip_t clip)
 {
     if (clip >= CLIP_COUNT) {

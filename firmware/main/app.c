@@ -35,6 +35,7 @@
 #include "linux/videodev2.h"
 #include "mosaico_module_camera.h"
 #include "nvs.h"
+#include "esp_iris.h"
 #include "photo_store.h"
 
 static const int VOLUME_LEVELS[] = {70, 88, 100}; /* quiet / loud / max */
@@ -95,11 +96,12 @@ static struct {
     esp_timer_handle_t motor_timer;
     bool sos_active;          /* red SOS screen is showing */
     sos_state_t sos_shown;
-    TickType_t sos_retry_at;
     int volume_level;
 } s;
 
 static void buzz(int ms);
+static void trace(char c);
+static bool take_injected_attempt(int16_t *buf, size_t max_samples, size_t *out_samples);
 
 /* ------------------------------------------------------------ "Say it with me" lesson */
 
@@ -193,6 +195,7 @@ static void lesson_step(void)
                 ai_worker_ensure_say(L.serial);
             }
             fyf_ui_lesson(LESSON_TALKING, L.word);
+            trace('A');
             L.t = xTaskGetTickCount();
             L.phase = L_ANSWER;
         }
@@ -217,7 +220,10 @@ static void lesson_step(void)
         audio_beep(1200, 180); /* "talk now" */
         vTaskDelay(pdMS_TO_TICKS(260));
         size_t n = 0;
-        const esp_err_t rec = audio_record(L.rec, LESSON_REC_SAMPLES, &n, 3000, 3500);
+        trace('L');
+        const esp_err_t rec = take_injected_attempt(L.rec, LESSON_REC_SAMPLES, &n)
+                                  ? ESP_OK
+                                  : audio_record(L.rec, LESSON_REC_SAMPLES, &n, 3000, 3500);
         audio_beep(600, 160); /* "got it" */
         L.t = xTaskGetTickCount();
         ++L.tries;
@@ -237,18 +243,32 @@ static void lesson_step(void)
         break;
     case L_CHECK: {
         attempt_state_t a = ai_worker_attempt_result();
-        if (a == ATTEMPT_PENDING && (xTaskGetTickCount() - L.t) > pdMS_TO_TICKS(7000)) {
-            a = ATTEMPT_CORRECT; /* network too slow: never leave the child hanging */
+        if (a == ATTEMPT_PENDING && (xTaskGetTickCount() - L.t) > pdMS_TO_TICKS(9000)) {
+            a = ATTEMPT_ERROR; /* network too slow: ask again, never a free "Great job" */
         }
         char heard[48];
         ai_worker_attempt_heard(heard, sizeof(heard));
         if (a == ATTEMPT_CORRECT) {
+            trace('c');
             fyf_ui_lesson_heard(LESSON_GREAT, L.word, heard[0] ? heard : NULL);
             buzz(120);
             audio_play_clip(L.lang == LANG_MS ? CLIP_GREAT_MS : L.lang == LANG_ZH ? CLIP_GREAT_ZH : CLIP_GREAT);
             L.t = xTaskGetTickCount();
             L.phase = L_FINISH;
+        } else if (a == ATTEMPT_ERROR) {
+            trace('e');
+            L.t = xTaskGetTickCount();
+            if (L.tries >= LESSON_MAX_TRIES) {
+                fyf_ui_lesson(LESSON_GREAT, L.word);
+                audio_play_clip(CLIP_GOODTRY);
+                L.phase = L_FINISH;
+            } else {
+                fyf_ui_lesson(LESSON_AGAIN, L.word);
+                audio_play_clip(CLIP_NOHEARD); /* "Hmm, I didn't hear you. Try again!" */
+                L.phase = L_AGAIN;
+            }
         } else if (a == ATTEMPT_WRONG) {
+            trace('w');
             L.t = xTaskGetTickCount();
             if (L.tries >= LESSON_MAX_TRIES) {
                 fyf_ui_lesson(LESSON_GREAT, L.word);
@@ -287,11 +307,13 @@ static void lesson_step(void)
     case L_FINISH:
         if (audio_done(800)) {
             if (!L.bonus_done) { /* English done: now the BM / Mandarin bonus */
+                ai_worker_ensure_say(L.serial); /* builds the bonus clips if they aren't ready */
                 L.t = xTaskGetTickCount();
                 L.phase = L_BONUS;
                 break;
             }
             fyf_ui_lesson(LESSON_HIDDEN, NULL);
+            trace('F');
             L.phase = L_IDLE;
         }
         break;
@@ -306,7 +328,6 @@ static void lesson_step(void)
             break;
         }
         if (!r.has_bonus) {
-            ai_worker_ensure_say(L.serial); /* also builds the bonus clips */
             if ((xTaskGetTickCount() - L.t) > pdMS_TO_TICKS(9000)) {
                 fyf_ui_lesson(LESSON_HIDDEN, NULL);
                 L.phase = L_IDLE;
@@ -314,6 +335,7 @@ static void lesson_step(void)
             break;
         }
         L.bonus_done = true;
+        trace('B');
         L.lang = lang;
         L.tries = 0;
         if (lang == LANG_MS) {
@@ -667,6 +689,8 @@ static void detail_lesson(uint32_t serial)
     ai_worker_get(serial, &r);
     if (r.state == AI_STATE_PENDING) {
         audio_play_clip(CLIP_THINKING);
+    } else if (!r.has_voice) {
+        ai_worker_ensure_say(serial); /* voice lives in Cloudflare: download it back */
     }
 }
 
@@ -709,17 +733,13 @@ static void refresh_live(void)
         if (st != s.sos_shown) {
             s.sos_shown = st;
             if (st == SOS_SENT) {
-                fyf_ui_sos_status(LV_SYMBOL_OK " Phone alerted!", true);
+                fyf_ui_sos_status(LV_SYMBOL_OK " Alert sent to your grown-up", true);
             } else if (st == SOS_FAILED) {
                 fyf_ui_sos_status("Couldn't reach phone - retrying...", false);
-                s.sos_retry_at = xTaskGetTickCount() + pdMS_TO_TICKS(3000);
             } else {
                 fyf_ui_sos_status(ai_worker_wifi_connected() ? "Sending to your grown-up's phone..."
                                                              : "Waiting for Wi-Fi...", false);
             }
-        }
-        if (st == SOS_FAILED && (int32_t)(xTaskGetTickCount() - s.sos_retry_at) >= 0) {
-            ai_worker_send_sos(); /* keep trying until it gets through */
         }
     } else if (s.state == ST_FINDS) {
         for (int i = 0; i < s.find_count; ++i) {
@@ -770,9 +790,19 @@ static void go_home(void)
     fyf_ui_show_home(s.volume_level);
 }
 
+static void do_capture_from(bool demo_knife);
 static void do_capture(void)
 {
-    if (!s.camera_ok) {
+    do_capture_from(false);
+}
+
+/* Demo danger photo (long-press the camera view): a knife picture instead of the camera frame. */
+extern const uint8_t knife_jpg_start[] asm("_binary_knife_jpg_start");
+extern const uint8_t knife_jpg_end[] asm("_binary_knife_jpg_end");
+
+static void do_capture_from(bool demo_knife)
+{
+    if (!demo_knife && !s.camera_ok) {
         audio_play_clip(CLIP_RETRY);
         return;
     }
@@ -780,7 +810,15 @@ static void do_capture(void)
     fyf_ui_capture_flash();
     audio_play_nice();
     const int64_t t0 = esp_timer_get_time();
-    if (grab_into(s.still) != ESP_OK || encode_jpeg(s.still, s.jpeg, &s.jpeg_len) != ESP_OK) {
+    if (demo_knife) {
+        const size_t len = (size_t)(knife_jpg_end - knife_jpg_start);
+        if (len > MAX_JPEG || decode_jpeg(knife_jpg_start, len, s.still, s.view_bytes) != ESP_OK) {
+            ESP_LOGW(TAG, "demo photo unusable");
+            return;
+        }
+        memcpy(s.jpeg, knife_jpg_start, len);
+        s.jpeg_len = (int)len;
+    } else if (grab_into(s.still) != ESP_OK || encode_jpeg(s.still, s.jpeg, &s.jpeg_len) != ESP_OK) {
         ESP_LOGW(TAG, "capture failed");
         s.camera_ok = false;
         return;
@@ -866,6 +904,11 @@ static void handle(const ui_cmd_t *cmd)
     case UI_CMD_CAPTURE:
         if (s.state == ST_CAMERA) {
             do_capture();
+        }
+        break;
+    case UI_CMD_DEMO_DANGER:
+        if (s.state == ST_CAMERA) {
+            do_capture_from(true);
         }
         break;
     case UI_CMD_KEEP:
@@ -993,6 +1036,113 @@ static esp_err_t alloc_buffers(void)
     return (s.preview && s.still && s.view && s.jpeg && L.rec) ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
+/* ------------------------------------------------------------ self-test (PC-driven, via ESP-Iris RPC)
+ *   mosaico.py iris rpc 18009 1 --payload shoot             -> Explore + shutter (real camera photo)
+ *   mosaico.py iris rpc 18009 1 --payload inject:wrong,right -> next lesson attempts use recorded audio
+ *   mosaico.py iris rpc 18009 1 --payload status            -> what the board is doing / what it heard
+ * The trace string records each lesson step: P photo, A answer, L listen, c correct, w wrong, g good-try,
+ * e judge error, B bonus start, F finished. */
+
+#define SELFTEST_SERVICE 0x4659 /* 'FY' */
+
+static char s_inject[4][8];
+static int s_inject_n, s_inject_pos;
+static char s_trace[64];
+
+static void trace(char c)
+{
+    const size_t n = strlen(s_trace);
+    if (n + 1 < sizeof(s_trace)) {
+        s_trace[n] = c;
+        s_trace[n + 1] = '\0';
+    }
+}
+
+/* Next injected attempt (instead of the mic): "wrong" = a different phrase, "right" = Pip saying the word. */
+static bool take_injected_attempt(int16_t *buf, size_t max_samples, size_t *out_samples)
+{
+    if (s_inject_pos >= s_inject_n) {
+        return false;
+    }
+    const char *tok = s_inject[s_inject_pos++];
+    size_t bytes = 0;
+    if (strcmp(tok, "wrong") == 0) {
+        const int16_t *pcm = NULL;
+        if (!audio_clip_pcm(CLIP_TRYAGAIN, &pcm, &bytes)) {
+            return false;
+        }
+        bytes = bytes > max_samples * 2 ? max_samples * 2 : bytes;
+        memcpy(buf, pcm, bytes);
+    } else {
+        char path[32];
+        photo_store_make_path(L.serial, L.lang == LANG_EN ? "wrd" : "bsy", path, sizeof(path));
+        if (L.lang == LANG_EN) {
+            ai_worker_prepare_test_word(L.serial); /* Pip saying just the word; wait up to 15 s for it */
+        }
+        esp_err_t got = ESP_FAIL;
+        for (int i = 0; i < 75 && got != ESP_OK; ++i) {
+            got = photo_store_read_file(path, (uint8_t *)buf, max_samples * 2, &bytes);
+            if (got != ESP_OK) {
+                vTaskDelay(pdMS_TO_TICKS(200));
+            }
+        }
+        if (got != ESP_OK) {
+            return false;
+        }
+    }
+    *out_samples = bytes / 2;
+    return *out_samples > 0;
+}
+
+static esp_err_t selftest_rpc(const esp_iris_rpc_request_t *req, uint8_t *resp, size_t cap, size_t *out, void *ctx)
+{
+    (void)ctx;
+    char cmd[64] = {0};
+    if (req->payload && req->payload_size) {
+        memcpy(cmd, req->payload, req->payload_size < sizeof(cmd) - 1 ? req->payload_size : sizeof(cmd) - 1);
+    }
+    if (strcmp(cmd, "shoot") == 0) {
+        s_trace[0] = '\0';
+        post(UI_CMD_EXPLORE);
+        vTaskDelay(pdMS_TO_TICKS(2500)); /* let the preview start */
+        post(UI_CMD_CAPTURE);
+        *out = (size_t)snprintf((char *)resp, cap, "ok: shutter pressed");
+        return ESP_OK;
+    }
+    if (strcmp(cmd, "danger") == 0) {
+        s_trace[0] = '\0';
+        post(UI_CMD_EXPLORE);
+        vTaskDelay(pdMS_TO_TICKS(2500));
+        post(UI_CMD_DEMO_DANGER);
+        *out = (size_t)snprintf((char *)resp, cap, "ok: demo danger photo");
+        return ESP_OK;
+    }
+    if (strncmp(cmd, "inject:", 7) == 0) {
+        s_inject_n = s_inject_pos = 0;
+        for (char *tok = strtok(cmd + 7, ","); tok && s_inject_n < 4; tok = strtok(NULL, ",")) {
+            strlcpy(s_inject[s_inject_n++], tok, sizeof(s_inject[0]));
+        }
+        *out = (size_t)snprintf((char *)resp, cap, "ok: %d attempts queued", s_inject_n);
+        return ESP_OK;
+    }
+    /* status */
+    ai_result_t r = {0};
+    if (L.serial) {
+        ai_worker_get(L.serial, &r);
+    }
+    char heard[48];
+    ai_worker_attempt_heard(heard, sizeof(heard));
+    *out = (size_t)snprintf((char *)resp, cap,
+                            "screen=%d lesson=%d lang=%d tries=%d trace=%s | photo=%04u ai=%d voice=%d say=%d "
+                            "bonus=%d cloud=%d | name='%s' fact='%s' word='%s' ms='%s' zh='%s' | heard='%s' "
+                            "attempt=%d wifi=%d",
+                            (int)s.state, (int)L.phase, (int)L.lang, L.tries, s_trace, (unsigned)L.serial,
+                            (int)r.state, r.has_voice, r.has_say, r.has_bonus, r.in_cloud, r.name, r.fun_fact,
+                            r.word, r.word_ms, r.word_py, heard, (int)ai_worker_attempt_result(),
+                            ai_worker_wifi_connected());
+    return ESP_OK;
+}
+
 void fyf_app_run(void)
 {
     setenv("TZ", "MYT-8", 1);
@@ -1020,6 +1170,9 @@ void fyf_app_run(void)
         esp_timer_create(&ta, &s.motor_timer);
     }
     buttons_init();
+    if (esp_iris_rpc_register(SELFTEST_SERVICE, 1, selftest_rpc, NULL) != ESP_OK) {
+        ESP_LOGW(TAG, "self-test RPC not registered");
+    }
     ai_worker_start();
     camera_try_open();
 

@@ -30,6 +30,7 @@
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_netif_sntp.h"
+#include "esp_vfs_fat.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -223,6 +224,8 @@ static bool read_result_json(uint32_t serial, ai_result_t *out, char *kid_line, 
     out->has_voice = stat(path, &st) == 0 && st.st_size > 0;
     photo_store_make_path(serial, "say", path, sizeof(path));
     out->has_say = out->word[0] && stat(path, &st) == 0 && st.st_size > 0;
+    photo_store_make_path(serial, "cld", path, sizeof(path));
+    out->in_cloud = stat(path, &st) == 0;
     photo_store_make_path(serial, "bon", path, sizeof(path));
     const bool bon = stat(path, &st) == 0 && st.st_size > 0;
     photo_store_make_path(serial, "bsy", path, sizeof(path));
@@ -303,6 +306,7 @@ bool ai_worker_wifi_connected(void)
 }
 
 static volatile sos_state_t s_sos_state;
+static TickType_t s_sos_retry_at;
 
 sos_state_t ai_worker_sos_state(void)
 {
@@ -312,6 +316,7 @@ sos_state_t ai_worker_sos_state(void)
 void ai_worker_send_sos(void)
 {
     s_sos_state = SOS_SENDING;
+    s_sos_retry_at = xTaskGetTickCount();
     s_sos_pending = true;
     if (s_task) {
         xTaskNotifyGive(s_task);
@@ -802,9 +807,9 @@ static bool contains_blocked(const char *text)
 
 static void apply_guardrail(cJSON *res)
 {
-    const char *fields[] = {"name", "fun_fact", "kid_line"};
+    const char *fields[] = {"name", "fun_fact", "kid_line", "word", "word_ms", "word_zh", "word_zh_pinyin"};
     bool bad = false;
-    for (size_t i = 0; i < 3; ++i) {
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
         const cJSON *f = cJSON_GetObjectItem(res, fields[i]);
         bad |= cJSON_IsString(f) && contains_blocked(f->valuestring);
     }
@@ -816,6 +821,9 @@ static void apply_guardrail(cJSON *res)
     cJSON_ReplaceItemInObject(res, "fun_fact", cJSON_CreateString("What a great find!"));
     cJSON_ReplaceItemInObject(res, "kid_line",
                               cJSON_CreateString("Wow, what an interesting find! Let's keep exploring. Great job, explorer!"));
+    for (size_t i = 3; i < sizeof(fields) / sizeof(fields[0]); ++i) { /* no word game for a replaced answer */
+        cJSON_ReplaceItemInObject(res, fields[i], cJSON_CreateString(""));
+    }
 }
 
 /* ---------------------------------------------------------------- pushover */
@@ -985,12 +993,24 @@ static void send_sos(void)
     }
     s_sos_state = (err == ESP_OK) ? SOS_SENT : SOS_FAILED;
     ESP_LOGW(TAG, "SOS delivery: %s", err == ESP_OK ? "SENT" : "FAILED");
+    if (err != ESP_OK) { /* keep trying every 3 s until the alert gets through */
+        s_sos_retry_at = xTaskGetTickCount() + pdMS_TO_TICKS(3000);
+        s_sos_pending = true;
+    }
     if (strlen(PUSHOVER_USER_KEY) && strlen(PUSHOVER_APP_TOKEN)) {
         pushover_alert("SOS! Your child needs help", msg, s_jpeg, jpeg_len);
     }
 }
 
 /* ---------------------------------------------------------------- worker */
+
+static void service_sos(void)
+{
+    if (s_sos_pending && s_wifi_up && (int32_t)(xTaskGetTickCount() - s_sos_retry_at) >= 0) {
+        s_sos_pending = false;
+        send_sos();
+    }
+}
 
 static bool photo_exists(uint32_t serial)
 {
@@ -1051,6 +1071,192 @@ static esp_err_t analyse(uint32_t serial)
     return err;
 }
 
+/* ---------------------------------------------------------------- Cloudflare sync
+ * Every find is uploaded to the findyourframe Worker (R2). The board keeps photos, thumbnails and results;
+ * big voice clips are deleted locally once they are safely in the cloud, and downloaded again on demand. */
+
+#ifndef FYF_CLOUD_URL
+#define FYF_CLOUD_URL ""
+#endif
+#ifndef FYF_CLOUD_TOKEN
+#define FYF_CLOUD_TOKEN ""
+#endif
+#define CLOUD_DEVICE   "mosaico"
+#define ROOM_FOR_VOICE (900 * 1024) /* free space wanted before making new voice clips */
+
+static const char *const CLOUD_FILES[][2] = {
+    {"jpg", "photo.jpg"}, {"thb", "thumb.rgb565"}, {"jsn", "result.json"}, {"pcm", "voice.pcm"}, {"say", "say.pcm"},
+};
+
+static bool local_file(uint32_t serial, const char *ext, size_t *size)
+{
+    char path[32];
+    photo_store_make_path(serial, ext, path, sizeof(path));
+    struct stat st;
+    if (stat(path, &st) != 0 || st.st_size <= 0) {
+        return false;
+    }
+    if (size) {
+        *size = (size_t)st.st_size;
+    }
+    return true;
+}
+
+static esp_err_t cloud_req(esp_http_client_method_t method, uint32_t serial, const char *kind, const uint8_t *body,
+                           size_t len, FILE *out_file, http_result_t *res)
+{
+    if (!FYF_CLOUD_URL[0] || !FYF_CLOUD_TOKEN[0]) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    char url[200];
+    snprintf(url, sizeof(url), "%s/v1/finds/%s/%u/%s", FYF_CLOUD_URL, CLOUD_DEVICE, (unsigned)serial, kind);
+    esp_http_client_config_t cfg = {
+        .url = url,
+        .timeout_ms = HTTP_TIMEOUT_MS,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+        .buffer_size = 4096,
+        .buffer_size_tx = 4096,
+    };
+    esp_http_client_handle_t c = esp_http_client_init(&cfg);
+    if (!c) {
+        return ESP_ERR_NO_MEM;
+    }
+    esp_http_client_set_header(c, "Authorization", "Bearer " FYF_CLOUD_TOKEN);
+    const esp_err_t err = http_exchange(c, method, body ? "application/octet-stream" : NULL, body, len, out_file, res);
+    esp_http_client_cleanup(c);
+    return err;
+}
+
+/* Upload every local file of a find; on success write the NNNN.cld marker. */
+static bool cloud_upload(uint32_t serial)
+{
+    if (local_file(serial, "cld", NULL)) {
+        return true;
+    }
+    if (!FYF_CLOUD_URL[0]) {
+        return false;
+    }
+    const TickType_t t0 = xTaskGetTickCount();
+    for (size_t i = 0; i < sizeof(CLOUD_FILES) / sizeof(CLOUD_FILES[0]); ++i) {
+        size_t size = 0;
+        if (!local_file(serial, CLOUD_FILES[i][0], &size)) {
+            continue;
+        }
+        uint8_t *buf = heap_caps_malloc(size, MALLOC_CAP_SPIRAM);
+        if (!buf) {
+            return false;
+        }
+        char path[32];
+        photo_store_make_path(serial, CLOUD_FILES[i][0], path, sizeof(path));
+        size_t n = 0;
+        esp_err_t err = photo_store_read_file(path, buf, size, &n);
+        http_result_t res = {0};
+        if (err == ESP_OK) {
+            err = cloud_req(HTTP_METHOD_PUT, serial, CLOUD_FILES[i][1], buf, n, NULL, &res);
+        }
+        heap_caps_free(buf);
+        if (err != ESP_OK || res.status != 200) {
+            ESP_LOGW(TAG, "cloud upload %04u/%s failed (HTTP %d)", (unsigned)serial, CLOUD_FILES[i][1], res.status);
+            return false;
+        }
+    }
+    char marker[32];
+    photo_store_make_path(serial, "cld", marker, sizeof(marker));
+    photo_store_write_file(marker, "1", 1);
+    store_result(serial); /* screen / status know it is backed up */
+    ESP_LOGI(TAG, "find %04u saved to Cloudflare (%u ms)", (unsigned)serial,
+             (unsigned)((xTaskGetTickCount() - t0) * portTICK_PERIOD_MS));
+    return true;
+}
+
+/* Download one file of a find from the cloud into the local store. */
+static esp_err_t cloud_fetch(uint32_t serial, const char *ext, const char *kind)
+{
+    char path[32], tmp[40];
+    photo_store_make_path(serial, ext, path, sizeof(path));
+    snprintf(tmp, sizeof(tmp), "%s~", path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) {
+        return ESP_FAIL;
+    }
+    http_result_t res = {0};
+    const esp_err_t err = cloud_req(HTTP_METHOD_GET, serial, kind, NULL, 0, f, &res);
+    fflush(f);
+    const long written = ftell(f);
+    fclose(f);
+    if (err != ESP_OK || res.status != 200 || written <= 0) {
+        unlink(tmp);
+        return ESP_FAIL;
+    }
+    unlink(path);
+    ESP_LOGI(TAG, "downloaded %04u/%s from Cloudflare (%ld bytes)", (unsigned)serial, kind, written);
+    return rename(tmp, path) == 0 ? ESP_OK : ESP_FAIL;
+}
+
+static uint64_t store_free_bytes(void)
+{
+    uint64_t total = 0, free_bytes = 0;
+    esp_vfs_fat_info("/photos", &total, &free_bytes);
+    return free_bytes;
+}
+
+static void store_result(uint32_t serial);
+
+/* Free space by removing voice clips of the oldest finds - only once they are safely in the cloud. */
+static void make_room(size_t need, uint32_t keep)
+{
+    if (store_free_bytes() >= need) {
+        return;
+    }
+    const uint32_t count = photo_store_get_count();
+    static const char *const audio[] = {"pcm", "say", "bon", "bsy"};
+    for (uint32_t i = 0; i < count && store_free_bytes() < need; ++i) {
+        const uint32_t s = photo_store_get_serial(i);
+        if (s == keep || !local_file(s, "pcm", NULL)) {
+            continue;
+        }
+        if (!cloud_upload(s)) {
+            continue; /* never delete something that isn't in the cloud */
+        }
+        for (size_t k = 0; k < sizeof(audio) / sizeof(audio[0]); ++k) {
+            char path[32];
+            photo_store_make_path(s, audio[k], path, sizeof(path));
+            unlink(path);
+        }
+        store_result(s);
+        ESP_LOGI(TAG, "freed voice of %04u (kept in Cloudflare), %u KB free", (unsigned)s,
+                 (unsigned)(store_free_bytes() / 1024));
+    }
+}
+
+/* Voice of a find that lives in the cloud: download it back. */
+static bool cloud_restore_voice(uint32_t serial)
+{
+    if (!local_file(serial, "cld", NULL)) {
+        return false;
+    }
+    make_room(ROOM_FOR_VOICE, serial);
+    const bool ok = cloud_fetch(serial, "pcm", "voice.pcm") == ESP_OK;
+    if (ok) {
+        cloud_fetch(serial, "say", "say.pcm"); /* optional */
+        store_result(serial);
+    }
+    return ok;
+}
+
+static void run_attempt(void);
+static void service_sos(void);
+static volatile bool s_attempt_requested;
+
+/* Urgent work first: a waiting child's word check, then any SOS. */
+static void service_urgent(void)
+{
+    if (s_attempt_requested) {
+        run_attempt();
+    }
+    service_sos();
+}
+
 static esp_err_t any_tts(const char *text, const char *path)
 {
     return (fish_tts(text, path) == ESP_OK || openai_tts(text, path) == ESP_OK) ? ESP_OK : ESP_FAIL;
@@ -1076,10 +1282,12 @@ static void make_bonus(uint32_t serial, const ai_result_t *r)
                  target);
         snprintf(retry, sizeof(retry), "Say it with me: %s!", target);
     }
+    service_urgent();
     photo_store_make_path(serial, "bsy", path, sizeof(path));
     if (any_tts(retry, path) != ESP_OK) {
         return;
     }
+    service_urgent();
     photo_store_make_path(serial, "bon", path, sizeof(path));
     if (any_tts(intro, path) == ESP_OK) {
         store_result(serial);
@@ -1094,6 +1302,10 @@ static esp_err_t speak(uint32_t serial)
     char line[300] = {0};
     if (!read_result_json(serial, &r, line, sizeof(line)) || !line[0]) {
         return ESP_FAIL;
+    }
+    make_room(ROOM_FOR_VOICE, serial);
+    if (!r.has_voice && r.in_cloud && cloud_restore_voice(serial)) {
+        return ESP_OK;
     }
     char path[32];
     photo_store_make_path(serial, "pcm", path, sizeof(path));
@@ -1132,10 +1344,34 @@ static esp_err_t speak(uint32_t serial)
     if (read_result_json(serial, &fresh, NULL, 0)) {
         make_bonus(serial, &fresh); /* BM / Mandarin bonus round, ready before the English game ends */
     }
+    cloud_upload(serial); /* back up the find to Cloudflare */
     return ESP_OK;
 }
 
 static volatile uint32_t s_say_request;
+static volatile uint32_t s_test_word_request;
+
+void ai_worker_prepare_test_word(uint32_t serial)
+{
+    s_test_word_request = serial;
+    if (s_task) {
+        xTaskNotifyGive(s_task);
+    }
+}
+
+static void run_test_word_request(void)
+{
+    const uint32_t serial = s_test_word_request;
+    s_test_word_request = 0;
+    ai_result_t r;
+    if (!serial || !read_result_json(serial, &r, NULL, 0) || !r.word[0]) {
+        return;
+    }
+    char path[32], text[48];
+    photo_store_make_path(serial, "wrd", path, sizeof(path));
+    snprintf(text, sizeof(text), "%s!", r.word);
+    any_tts(text, path);
+}
 
 void ai_worker_ensure_say(uint32_t serial)
 {
@@ -1151,7 +1387,13 @@ static void run_say_request(void)
     const uint32_t serial = s_say_request;
     s_say_request = 0;
     ai_result_t r;
-    if (!serial || !read_result_json(serial, &r, NULL, 0) || !r.word[0]) {
+    if (!serial || !read_result_json(serial, &r, NULL, 0)) {
+        return;
+    }
+    if (!r.has_voice && r.in_cloud && cloud_restore_voice(serial)) {
+        read_result_json(serial, &r, NULL, 0);
+    }
+    if (!r.word[0]) {
         return;
     }
     if (!r.has_say) {
@@ -1169,10 +1411,9 @@ static void run_say_request(void)
 /* ---------------------------------------------------------------- pronunciation check */
 
 static volatile attempt_state_t s_attempt = ATTEMPT_IDLE;
-static volatile bool s_attempt_requested;
 static const int16_t *s_attempt_pcm;
 static size_t s_attempt_samples;
-static char s_attempt_word[32];
+static char s_attempt_word[112];
 static char s_attempt_heard[48];
 
 void ai_worker_attempt_heard(char *out, size_t n)
@@ -1199,81 +1440,6 @@ void ai_worker_check_attempt(const int16_t *pcm, size_t samples, const char *tar
 attempt_state_t ai_worker_attempt_result(void)
 {
     return s_attempt;
-}
-
-/* Lowercase letters only, and spell sounds the way kids say them ("ph" -> "f"). */
-static void sound_key(const char *in, char *out, size_t n)
-{
-    size_t j = 0;
-    for (size_t i = 0; in[i] && j + 1 < n; ++i) {
-        char c = (char)tolower((unsigned char)in[i]);
-        if (c == 'p' && tolower((unsigned char)in[i + 1]) == 'h') {
-            out[j++] = 'f';
-            ++i;
-        } else if (c >= 'a' && c <= 'z') {
-            if (c == 'c' || c == 'q') {
-                c = 'k';
-            }
-            if (j == 0 || out[j - 1] != c) { /* collapse doubled letters */
-                out[j++] = c;
-            }
-        }
-    }
-    out[j] = '\0';
-}
-
-static int edit_distance(const char *a, const char *b)
-{
-    const size_t la = strlen(a), lb = strlen(b);
-    if (la > 40 || lb > 40) {
-        return 99;
-    }
-    int prev[41], cur[41];
-    for (size_t j = 0; j <= lb; ++j) {
-        prev[j] = (int)j;
-    }
-    for (size_t i = 1; i <= la; ++i) {
-        cur[0] = (int)i;
-        for (size_t j = 1; j <= lb; ++j) {
-            const int sub = prev[j - 1] + (a[i - 1] != b[j - 1]);
-            const int del = prev[j] + 1, ins = cur[j - 1] + 1;
-            cur[j] = sub < del ? (sub < ins ? sub : ins) : (del < ins ? del : ins);
-        }
-        memcpy(prev, cur, sizeof(int) * (lb + 1));
-    }
-    return prev[lb];
-}
-
-/* Kid-lenient: right if any spoken word (or the whole phrase) sounds close to the target. */
-static bool sounds_right(const char *heard, const char *target)
-{
-    char t[48], h[160];
-    sound_key(target, t, sizeof(t));
-    sound_key(heard, h, sizeof(h));
-    if (!t[0]) {
-        return true;
-    }
-    if (strstr(h, t)) {
-        return true;
-    }
-    const int tl = (int)strlen(t);
-    const int allowed = tl <= 4 ? 1 : tl <= 7 ? 2 : 3;
-    /* compare against every substring window of the target's length (+-1) */
-    const int hl = (int)strlen(h);
-    for (int len = tl - 1; len <= tl + 1; ++len) {
-        for (int start = 0; len > 0 && start + len <= hl; ++start) {
-            char win[48];
-            if (len >= (int)sizeof(win)) {
-                continue;
-            }
-            memcpy(win, h + start, (size_t)len);
-            win[len] = '\0';
-            if (edit_distance(win, t) <= allowed) {
-                return true;
-            }
-        }
-    }
-    return false;
 }
 
 /* Malay / Mandarin: an audio-aware model hears the attempt and knows the target word (kid-lenient). */
@@ -1306,8 +1472,10 @@ static void run_attempt_judge(void)
     b64[olen] = '\0';
     heap_caps_free(wav);
 
-    const char *lang = s_attempt_lang == LANG_MS ? "Malay (Bahasa Melayu)" : "Mandarin Chinese";
-    char ask[160];
+    const char *lang = s_attempt_lang == LANG_MS   ? "Malay (Bahasa Melayu)"
+                       : s_attempt_lang == LANG_ZH ? "Mandarin Chinese"
+                                                   : "English";
+    char ask[256];
     snprintf(ask, sizeof(ask), "The child was asked to say the %s word: %s. Did they say it?", lang, s_attempt_word);
     cJSON *body = cJSON_CreateObject();
     cJSON_AddStringToObject(body, "model", "gpt-audio");
@@ -1316,11 +1484,18 @@ static void run_attempt_judge(void)
     cJSON *msgs = cJSON_AddArrayToObject(body, "messages");
     cJSON *sys = cJSON_CreateObject();
     cJSON_AddStringToObject(sys, "role", "system");
-    cJSON_AddStringToObject(sys, "content",
-                            "You check a young child's (age 3-6) pronunciation in a language game. Be kind and "
-                            "lenient: accents, child speech and approximate tones count as yes, and when it is close, "
-                            "answer yes. Answer no only if it is clearly a different word, silence, or English instead "
-                            "of the target language. Reply with exactly one word: yes or no.");
+    cJSON_AddStringToObject(
+        sys, "content",
+        s_attempt_lang == LANG_EN
+            ? "You check a young child's (age 3-6) pronunciation in an English word game. Answer yes ONLY if the "
+              "child said the target word. A different word is no, even if it rhymes or sounds similar (for example "
+              "'fall' or 'ball' for 'stall', 'night' for 'light', 'battle' for 'bottle', 'bone' for 'phone', 'bear' "
+              "for 'chair'). Silence, noise or a whole different phrase is no. Child pronunciation, an accent, or "
+              "slightly unclear but clearly the same word is yes. Reply with exactly one word: yes or no."
+            : "You check a young child's (age 3-6) pronunciation in a language game. Be kind and lenient: accents, "
+              "child speech and approximate tones count as yes, and when it is close, answer yes. Answer no only if "
+              "it is clearly a different word, silence, or English instead of the target language. Reply with "
+              "exactly one word: yes or no.");
     cJSON_AddItemToArray(msgs, sys);
     cJSON *user = cJSON_CreateObject();
     cJSON_AddStringToObject(user, "role", "user");
@@ -1349,93 +1524,33 @@ static void run_attempt_judge(void)
         openai_request(OPENAI_CHAT_URL, HTTP_METHOD_POST, (const uint8_t *)payload, strlen(payload), NULL, &res);
     cJSON_free(payload);
     if (err != ESP_OK || res.status != 200) {
-        ESP_LOGW(TAG, "judge failed (HTTP %d) -> counting as correct", res.status);
-        s_attempt = ATTEMPT_CORRECT;
+        ESP_LOGW(TAG, "judge failed (HTTP %d)", res.status);
+        snprintf(s_attempt_heard, sizeof(s_attempt_heard), "judge HTTP %d", res.status);
+        s_attempt = ATTEMPT_ERROR;
         return;
     }
-    bool yes = true;
+    int verdict = -1; /* 1 yes, 0 no, -1 unusable */
     cJSON *root = cJSON_Parse((const char *)s_resp);
     const cJSON *msg = cJSON_GetObjectItem(cJSON_GetArrayItem(cJSON_GetObjectItem(root, "choices"), 0), "message");
     const cJSON *text = cJSON_GetObjectItem(msg, "content");
     if (cJSON_IsString(text)) {
-        yes = strncasecmp(text->valuestring, "no", 2) != 0;
+        const char *v = text->valuestring;
+        while (*v == ' ' || *v == '\n' || *v == '"') {
+            ++v;
+        }
+        verdict = strncasecmp(v, "yes", 3) == 0 ? 1 : strncasecmp(v, "no", 2) == 0 ? 0 : -1;
+        strlcpy(s_attempt_heard, v, sizeof(s_attempt_heard));
     }
     cJSON_Delete(root);
     ESP_LOGI(TAG, "judge (%s): target='%s' -> %s (%u ms)", s_attempt_lang == LANG_MS ? "BM" : "ZH", s_attempt_word,
-             yes ? "YES" : "NO", (unsigned)((xTaskGetTickCount() - t0) * portTICK_PERIOD_MS));
-    s_attempt = yes ? ATTEMPT_CORRECT : ATTEMPT_WRONG;
+             verdict == 1 ? "YES" : verdict == 0 ? "NO" : "UNCLEAR", (unsigned)((xTaskGetTickCount() - t0) * portTICK_PERIOD_MS));
+    s_attempt = verdict == 1 ? ATTEMPT_CORRECT : verdict == 0 ? ATTEMPT_WRONG : ATTEMPT_ERROR;
 }
 
 static void run_attempt(void)
 {
     s_attempt_requested = false;
-    if (s_attempt_lang != LANG_EN) {
-        run_attempt_judge();
-        return;
-    }
-    const size_t pcm_bytes = s_attempt_samples * 2;
-    static const char *boundary = "fyfAttemptB0undary";
-    char prompt[96];
-    snprintf(prompt, sizeof(prompt), "A young child repeating one word: %s", s_attempt_word);
-    char head[600];
-    int hl = snprintf(head, sizeof(head),
-                      "--%s\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpt-4o-mini-transcribe\r\n"
-                      "--%s\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nen\r\n"
-                      "--%s\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n%s\r\n"
-                      "--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"say.wav\"\r\n"
-                      "Content-Type: audio/wav\r\n\r\n",
-                      boundary, boundary, boundary, prompt, boundary);
-    char tail[64];
-    const int tl = snprintf(tail, sizeof(tail), "\r\n--%s--\r\n", boundary);
-    const size_t total = (size_t)hl + 44 + pcm_bytes + (size_t)tl;
-    uint8_t *body = heap_caps_malloc(total, MALLOC_CAP_SPIRAM);
-    if (!body) {
-        s_attempt = ATTEMPT_CORRECT; /* never block the child on our errors */
-        return;
-    }
-    memcpy(body, head, (size_t)hl);
-    uint8_t *w = body + hl;
-    const uint32_t rate = 24000, byte_rate = rate * 2, data_len = (uint32_t)pcm_bytes, riff_len = 36 + data_len;
-    memcpy(w, "RIFF", 4); memcpy(w + 4, &riff_len, 4); memcpy(w + 8, "WAVEfmt ", 8);
-    const uint32_t fmt_len = 16; const uint16_t pcm_fmt = 1, ch = 1, align = 2, bits = 16;
-    memcpy(w + 16, &fmt_len, 4); memcpy(w + 20, &pcm_fmt, 2); memcpy(w + 22, &ch, 2);
-    memcpy(w + 24, &rate, 4); memcpy(w + 28, &byte_rate, 4); memcpy(w + 32, &align, 2); memcpy(w + 34, &bits, 2);
-    memcpy(w + 36, "data", 4); memcpy(w + 40, &data_len, 4);
-    memcpy(w + 44, s_attempt_pcm, pcm_bytes);
-    memcpy(w + 44 + pcm_bytes, tail, (size_t)tl);
-
-    char ctype[64];
-    snprintf(ctype, sizeof(ctype), "multipart/form-data; boundary=%s", boundary);
-    http_result_t res = {0};
-    const TickType_t t0 = xTaskGetTickCount();
-    esp_err_t err = ESP_FAIL;
-    for (int attempt = 0; attempt < 2 && err != ESP_OK; ++attempt) {
-        esp_http_client_handle_t c = openai_client("https://api.openai.com/v1/audio/transcriptions");
-        if (!c) {
-            break;
-        }
-        err = http_exchange(c, HTTP_METHOD_POST, ctype, body, total, NULL, &res);
-        if (err != ESP_OK) {
-            openai_drop();
-        } else {
-            s_last_openai = xTaskGetTickCount();
-        }
-    }
-    heap_caps_free(body);
-    if (err != ESP_OK || res.status != 200) {
-        ESP_LOGW(TAG, "transcribe failed (HTTP %d) -> counting as correct", res.status);
-        s_attempt = ATTEMPT_CORRECT;
-        return;
-    }
-    cJSON *root = cJSON_Parse((const char *)s_resp);
-    const cJSON *text = cJSON_GetObjectItem(root, "text");
-    const char *heard = cJSON_IsString(text) ? text->valuestring : "";
-    const bool ok = sounds_right(heard, s_attempt_word);
-    strlcpy(s_attempt_heard, heard, sizeof(s_attempt_heard));
-    ESP_LOGI(TAG, "attempt: target='%s' heard='%s' -> %s (%u ms)", s_attempt_word, heard, ok ? "CORRECT" : "WRONG",
-             (unsigned)((xTaskGetTickCount() - t0) * portTICK_PERIOD_MS));
-    cJSON_Delete(root);
-    s_attempt = ok ? ATTEMPT_CORRECT : ATTEMPT_WRONG;
+    run_attempt_judge(); /* all languages: audio judge (English is strict about rhymes; tested 16/17) */
 }
 
 /* Newest waiting photo first: the one the child just took matters most. */
@@ -1452,7 +1567,7 @@ static bool next_job(uint32_t *serial, bool *need_vision)
             break;
         }
         const bool vision = e->result.state == AI_STATE_PENDING;
-        const bool voice = !vision && !e->result.has_voice;
+        const bool voice = !vision && !e->result.has_voice && !e->result.in_cloud;
         if ((vision || voice) && (e->retry_at == 0 || (int32_t)(now - e->retry_at) >= 0)) {
             *serial = s;
             *need_vision = vision;
@@ -1483,15 +1598,15 @@ static void worker_task(void *arg)
         if (!s_wifi_up) {
             continue;
         }
-        if (s_sos_pending) {
-            s_sos_pending = false;
-            send_sos();
-        }
+        service_sos();
         if (s_attempt_requested) { /* the child is waiting: highest priority */
             run_attempt();
         }
         if (s_say_request) {
             run_say_request();
+        }
+        if (s_test_word_request) {
+            run_test_word_request();
         }
         uint32_t serial = 0;
         bool vision = false;
@@ -1510,10 +1625,7 @@ static void worker_task(void *arg)
                 ESP_LOGW(TAG, "photo %04u %s failed, will retry", (unsigned)serial, vision ? "vision" : "voice");
                 note_failure(serial);
             }
-            if (s_sos_pending) {
-                s_sos_pending = false;
-                send_sos();
-            }
+            service_sos();
         }
         if (!worked && s_warm_requested) {
             s_warm_requested = false;
