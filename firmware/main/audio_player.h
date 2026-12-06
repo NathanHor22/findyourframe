@@ -28,6 +28,8 @@ typedef enum {
     CLIP_TRYAGAIN,
     CLIP_GOODTRY,
     CLIP_NOHEARD,
+    CLIP_GREAT_MS, /* "Wah, pandai! Great job!" */
+    CLIP_GREAT_ZH, /* "很棒! Great job!" */
     CLIP_COUNT,
 } audio_clip_t;
 

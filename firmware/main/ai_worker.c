@@ -9,6 +9,7 @@
 #include "ai_worker.h"
 
 #include <ctype.h>
+#include <strings.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -60,7 +61,7 @@
 #define OPENAI_TTS_URL    "https://api.openai.com/v1/audio/speech"
 #define OPENAI_WARM_URL   "https://api.openai.com/v1/models/" VISION_MODEL
 #define DEMO_LOCATION     "Asia Pacific University (APU), Technology Park Malaysia, Bukit Jalil, Kuala Lumpur"
-#define DEMO_MAP_URL      "https://maps.google.com/?q=3.0554,101.7005"
+#define DEMO_MAP_URL      "https://maps.google.com/?q=3.0554%2C101.7005" /* comma encoded: ntfy action headers split on "," */
 
 #define MAX_JPEG          (256 * 1024)
 #define MAX_RESP          (32 * 1024)
@@ -94,6 +95,10 @@ static const char *VISION_PROMPT =
     "praise at the end (a word game follows). "
     "word: the ONE simple English word (rarely two) the child should practise saying, e.g. 'phone', 'bottle', "
     "'ladybug', 'chair'; for people use 'grown-up' or 'friend'; empty string if dangerous. "
+    "word_ms: the same word in everyday Malaysian Bahasa Melayu, e.g. 'botol', 'telefon bimbit', 'kerusi'. "
+    "word_zh: the same word in simplified Chinese characters, e.g. '瓶子', '手机', '椅子'. "
+    "word_zh_pinyin: its pinyin with tone marks, e.g. 'píngzi', 'shǒujī', 'yǐzi'. "
+    "All three are empty strings if dangerous. "
     "dangerous: true ONLY if a clearly dangerous thing is the main subject or very close to the camera: "
     "knife, scissors, blade, fire or flame, hot stove, open water or river close up, road with traffic, "
     "electrical socket, medicine or pills, broken glass, deep drop. Distant scenery does not count. "
@@ -179,6 +184,18 @@ static bool read_result_json(uint32_t serial, ai_result_t *out, char *kid_line, 
     const cJSON *word = cJSON_GetObjectItem(root, "word");
     if (cJSON_IsString(word) && !cJSON_IsTrue(danger)) {
         strlcpy(out->word, word->valuestring, sizeof(out->word));
+        const cJSON *ms = cJSON_GetObjectItem(root, "word_ms");
+        const cJSON *zh = cJSON_GetObjectItem(root, "word_zh");
+        const cJSON *py = cJSON_GetObjectItem(root, "word_zh_pinyin");
+        if (cJSON_IsString(ms)) {
+            strlcpy(out->word_ms, ms->valuestring, sizeof(out->word_ms));
+        }
+        if (cJSON_IsString(zh)) {
+            strlcpy(out->word_zh, zh->valuestring, sizeof(out->word_zh));
+        }
+        if (cJSON_IsString(py)) {
+            strlcpy(out->word_py, py->valuestring, sizeof(out->word_py));
+        }
     }
     if (cJSON_IsString(name)) {
         strlcpy(out->name, name->valuestring, sizeof(out->name));
@@ -206,6 +223,10 @@ static bool read_result_json(uint32_t serial, ai_result_t *out, char *kid_line, 
     out->has_voice = stat(path, &st) == 0 && st.st_size > 0;
     photo_store_make_path(serial, "say", path, sizeof(path));
     out->has_say = out->word[0] && stat(path, &st) == 0 && st.st_size > 0;
+    photo_store_make_path(serial, "bon", path, sizeof(path));
+    const bool bon = stat(path, &st) == 0 && st.st_size > 0;
+    photo_store_make_path(serial, "bsy", path, sizeof(path));
+    out->has_bonus = bon && stat(path, &st) == 0 && st.st_size > 0;
     return true;
 }
 
@@ -281,8 +302,16 @@ bool ai_worker_wifi_connected(void)
     return s_wifi_up;
 }
 
+static volatile sos_state_t s_sos_state;
+
+sos_state_t ai_worker_sos_state(void)
+{
+    return s_sos_state;
+}
+
 void ai_worker_send_sos(void)
 {
+    s_sos_state = SOS_SENDING;
     s_sos_pending = true;
     if (s_task) {
         xTaskNotifyGive(s_task);
@@ -617,11 +646,15 @@ static cJSON *vision_schema(void)
     cJSON *s = cJSON_CreateObject();
     cJSON_AddStringToObject(s, "type", "object");
     cJSON_AddFalseToObject(s, "additionalProperties");
-    const char *req[] = {"name", "category", "fun_fact", "kid_line", "word", "dangerous", "danger_reason"};
-    cJSON_AddItemToObject(s, "required", cJSON_CreateStringArray(req, 7));
+    const char *req[] = {"name",    "category", "fun_fact",       "kid_line",  "word",
+                         "word_ms", "word_zh",  "word_zh_pinyin", "dangerous", "danger_reason"};
+    cJSON_AddItemToObject(s, "required", cJSON_CreateStringArray(req, 10));
     cJSON *p = cJSON_AddObjectToObject(s, "properties");
     cJSON_AddStringToObject(cJSON_AddObjectToObject(p, "name"), "type", "string");
     cJSON_AddStringToObject(cJSON_AddObjectToObject(p, "word"), "type", "string");
+    cJSON_AddStringToObject(cJSON_AddObjectToObject(p, "word_ms"), "type", "string");
+    cJSON_AddStringToObject(cJSON_AddObjectToObject(p, "word_zh"), "type", "string");
+    cJSON_AddStringToObject(cJSON_AddObjectToObject(p, "word_zh_pinyin"), "type", "string");
     cJSON_AddStringToObject(cJSON_AddObjectToObject(p, "fun_fact"), "type", "string");
     cJSON *cat = cJSON_AddObjectToObject(p, "category");
     cJSON_AddStringToObject(cat, "type", "string");
@@ -851,6 +884,77 @@ static esp_err_t pushover_alert(const char *title, const char *message, const ui
     return (err == ESP_OK && res.status == 200) ? ESP_OK : ESP_FAIL;
 }
 
+/* ntfy.sh push to the parent's phone: urgent priority (alarm), photo attached, "Open map" button. */
+#ifndef NTFY_TOPIC
+#define NTFY_TOPIC ""
+#endif
+static esp_err_t ntfy_alert(const char *title, const char *message, const uint8_t *jpeg, size_t jpeg_len)
+{
+    if (!NTFY_TOPIC[0]) {
+        ESP_LOGW(TAG, "ntfy topic not set; alert skipped: %s", title);
+        return ESP_ERR_INVALID_STATE;
+    }
+    /* An SOS must get out: close the AI keep-alive TLS sessions so this one has enough internal RAM. */
+    openai_drop();
+    fish_drop();
+    esp_err_t err = ESP_FAIL;
+    http_result_t res = {0};
+    for (int attempt = 0; attempt < 4 && (err != ESP_OK || res.status != 200); ++attempt) {
+        esp_http_client_config_t cfg = {
+            .url = "https://ntfy.sh/" NTFY_TOPIC,
+            .timeout_ms = HTTP_TIMEOUT_MS,
+            .crt_bundle_attach = esp_crt_bundle_attach,
+            .buffer_size = 4096,
+            .buffer_size_tx = 4096,
+        };
+        esp_http_client_handle_t c = esp_http_client_init(&cfg);
+        if (!c) {
+            break;
+        }
+        esp_http_client_set_header(c, "Title", title);
+        esp_http_client_set_header(c, "Priority", "urgent");
+        esp_http_client_set_header(c, "Tags", "rotating_light,sos");
+        esp_http_client_set_header(c, "Click", DEMO_MAP_URL);
+        esp_http_client_set_header(c, "Actions", "view, Open map, " DEMO_MAP_URL);
+        if (jpeg && jpeg_len) {
+            /* Photo as the body, text in the Message header (ntfy attachment mode).
+             * Headers can't contain newlines: ntfy turns a literal "\n" back into one. */
+            char hdr[400];
+            size_t j = 0;
+            for (size_t i = 0; message[i] && j + 3 < sizeof(hdr); ++i) {
+                if (message[i] == '\n') {
+                    hdr[j++] = '\\';
+                    hdr[j++] = 'n';
+                } else if ((unsigned char)message[i] >= 0x20 && (unsigned char)message[i] < 0x7f) {
+                    hdr[j++] = message[i];
+                }
+            }
+            hdr[j] = '\0';
+            esp_http_client_set_header(c, "Message", hdr);
+            esp_http_client_set_header(c, "Filename", "photo.jpg");
+            err = http_exchange(c, HTTP_METHOD_PUT, "image/jpeg", jpeg, jpeg_len, NULL, &res);
+        } else {
+            err = http_exchange(c, HTTP_METHOD_POST, "text/plain", (const uint8_t *)message, strlen(message), NULL,
+                                &res);
+        }
+        esp_http_client_cleanup(c);
+        if (err != ESP_OK || res.status != 200) {
+            vTaskDelay(pdMS_TO_TICKS(800));
+        }
+    }
+    ESP_LOGI(TAG, "ntfy alert '%s': HTTP %d", title, res.status);
+    return (err == ESP_OK && res.status == 200) ? ESP_OK : ESP_FAIL;
+}
+
+/* Parent alert: ntfy (phone alarm) first, Pushover too if configured. */
+static void parent_alert(const char *title, const char *message, const uint8_t *jpeg, size_t jpeg_len)
+{
+    ntfy_alert(title, message, jpeg, jpeg_len);
+    if (strlen(PUSHOVER_USER_KEY) && strlen(PUSHOVER_APP_TOKEN)) {
+        pushover_alert(title, message, jpeg, jpeg_len);
+    }
+}
+
 static void now_string(char *out, size_t n)
 {
     time_t t = time(NULL);
@@ -874,7 +978,16 @@ static void send_sos(void)
     if (count == 0 || photo_store_load_jpeg(count - 1, s_jpeg, MAX_JPEG, &jpeg_len) != ESP_OK) {
         jpeg_len = 0;
     }
-    pushover_alert("SOS! Your child needs help", msg, s_jpeg, jpeg_len);
+    /* Photo first; if that upload fails, a text-only alert still gets through. */
+    esp_err_t err = ntfy_alert("SOS! Your child needs help", msg, s_jpeg, jpeg_len);
+    if (err != ESP_OK && jpeg_len) {
+        err = ntfy_alert("SOS! Your child needs help", msg, NULL, 0);
+    }
+    s_sos_state = (err == ESP_OK) ? SOS_SENT : SOS_FAILED;
+    ESP_LOGW(TAG, "SOS delivery: %s", err == ESP_OK ? "SENT" : "FAILED");
+    if (strlen(PUSHOVER_USER_KEY) && strlen(PUSHOVER_APP_TOKEN)) {
+        pushover_alert("SOS! Your child needs help", msg, s_jpeg, jpeg_len);
+    }
 }
 
 /* ---------------------------------------------------------------- worker */
@@ -931,11 +1044,47 @@ static esp_err_t analyse(uint32_t serial)
             char msg[320];
             snprintf(msg, sizeof(msg), "Your child photographed something dangerous: %s. %s\n%s", name,
                      cJSON_IsString(reason) ? reason->valuestring : "", DEMO_LOCATION);
-            pushover_alert("Danger spotted by your child", msg, s_jpeg, jpeg_len);
+            parent_alert("Danger spotted by your child", msg, s_jpeg, jpeg_len);
         }
     }
     cJSON_Delete(res);
     return err;
+}
+
+static esp_err_t any_tts(const char *text, const char *path)
+{
+    return (fish_tts(text, path) == ESP_OK || openai_tts(text, path) == ESP_OK) ? ESP_OK : ESP_FAIL;
+}
+
+/* Bonus round clips: "Now in Malay! Bottle in Malay is botol. Say it with me: botol!" (+ short retry). */
+static void make_bonus(uint32_t serial, const ai_result_t *r)
+{
+    if (r->has_bonus || !r->word[0]) {
+        return;
+    }
+    const lesson_lang_t lang = ai_bonus_lang(serial);
+    const char *target = lang == LANG_MS ? r->word_ms : r->word_zh;
+    if (!target[0]) {
+        return; /* older photo without translations */
+    }
+    char intro[200], retry[96], path[32];
+    if (lang == LANG_MS) {
+        snprintf(intro, sizeof(intro), "Now in Malay! %s in Malay is %s. Say it with me: %s!", r->word, target, target);
+        snprintf(retry, sizeof(retry), "Say it with me: %s!", target);
+    } else {
+        snprintf(intro, sizeof(intro), "Now in Chinese! %s in Chinese is %s. Say it with me: %s!", r->word, target,
+                 target);
+        snprintf(retry, sizeof(retry), "Say it with me: %s!", target);
+    }
+    photo_store_make_path(serial, "bsy", path, sizeof(path));
+    if (any_tts(retry, path) != ESP_OK) {
+        return;
+    }
+    photo_store_make_path(serial, "bon", path, sizeof(path));
+    if (any_tts(intro, path) == ESP_OK) {
+        store_result(serial);
+        ESP_LOGI(TAG, "bonus (%s) ready for %04u: %s", lang == LANG_MS ? "BM" : "ZH", (unsigned)serial, target);
+    }
 }
 
 /* Phase 2: kid_line -> voice file. */
@@ -979,6 +1128,10 @@ static esp_err_t speak(uint32_t serial)
         return ESP_OK;
     }
     store_result(serial);
+    ai_result_t fresh;
+    if (read_result_json(serial, &fresh, NULL, 0)) {
+        make_bonus(serial, &fresh); /* BM / Mandarin bonus round, ready before the English game ends */
+    }
     return ESP_OK;
 }
 
@@ -998,16 +1151,19 @@ static void run_say_request(void)
     const uint32_t serial = s_say_request;
     s_say_request = 0;
     ai_result_t r;
-    if (!serial || !read_result_json(serial, &r, NULL, 0) || !r.word[0] || r.has_say) {
+    if (!serial || !read_result_json(serial, &r, NULL, 0) || !r.word[0]) {
         return;
     }
-    char path[32], say[80];
-    photo_store_make_path(serial, "say", path, sizeof(path));
-    snprintf(say, sizeof(say), "Say it with me: %s!", r.word);
-    if (fish_tts(say, path) == ESP_OK || openai_tts(say, path) == ESP_OK) {
-        store_result(serial);
-        ESP_LOGI(TAG, "say clip ready for %04u (%s)", (unsigned)serial, r.word);
+    if (!r.has_say) {
+        char path[32], say[80];
+        photo_store_make_path(serial, "say", path, sizeof(path));
+        snprintf(say, sizeof(say), "Say it with me: %s!", r.word);
+        if (any_tts(say, path) == ESP_OK) {
+            store_result(serial);
+            ESP_LOGI(TAG, "say clip ready for %04u (%s)", (unsigned)serial, r.word);
+        }
     }
+    make_bonus(serial, &r);
 }
 
 /* ---------------------------------------------------------------- pronunciation check */
@@ -1024,9 +1180,12 @@ void ai_worker_attempt_heard(char *out, size_t n)
     strlcpy(out, s_attempt_heard, n);
 }
 
-void ai_worker_check_attempt(const int16_t *pcm, size_t samples, const char *target_word)
+static lesson_lang_t s_attempt_lang;
+
+void ai_worker_check_attempt(const int16_t *pcm, size_t samples, const char *target_word, lesson_lang_t lang)
 {
     s_attempt_heard[0] = '\0';
+    s_attempt_lang = lang;
     s_attempt_pcm = pcm;
     s_attempt_samples = samples;
     strlcpy(s_attempt_word, target_word ? target_word : "", sizeof(s_attempt_word));
@@ -1117,9 +1276,103 @@ static bool sounds_right(const char *heard, const char *target)
     return false;
 }
 
+/* Malay / Mandarin: an audio-aware model hears the attempt and knows the target word (kid-lenient). */
+static void run_attempt_judge(void)
+{
+    const size_t pcm_bytes = s_attempt_samples * 2;
+    const size_t wav_len = 44 + pcm_bytes;
+    uint8_t *wav = heap_caps_malloc(wav_len, MALLOC_CAP_SPIRAM);
+    size_t b64_len = 0;
+    char *b64 = NULL;
+    if (wav) {
+        const uint32_t rate = 24000, byte_rate = rate * 2, data_len = (uint32_t)pcm_bytes, riff_len = 36 + data_len;
+        const uint32_t fmt_len = 16;
+        const uint16_t pcm_fmt = 1, ch = 1, align = 2, bits = 16;
+        memcpy(wav, "RIFF", 4); memcpy(wav + 4, &riff_len, 4); memcpy(wav + 8, "WAVEfmt ", 8);
+        memcpy(wav + 16, &fmt_len, 4); memcpy(wav + 20, &pcm_fmt, 2); memcpy(wav + 22, &ch, 2);
+        memcpy(wav + 24, &rate, 4); memcpy(wav + 28, &byte_rate, 4); memcpy(wav + 32, &align, 2);
+        memcpy(wav + 34, &bits, 2); memcpy(wav + 36, "data", 4); memcpy(wav + 40, &data_len, 4);
+        memcpy(wav + 44, s_attempt_pcm, pcm_bytes);
+        mbedtls_base64_encode(NULL, 0, &b64_len, wav, wav_len);
+        b64 = heap_caps_malloc(b64_len + 1, MALLOC_CAP_SPIRAM);
+    }
+    if (!b64) {
+        heap_caps_free(wav);
+        s_attempt = ATTEMPT_CORRECT; /* never block the child on our errors */
+        return;
+    }
+    size_t olen = 0;
+    mbedtls_base64_encode((unsigned char *)b64, b64_len + 1, &olen, wav, wav_len);
+    b64[olen] = '\0';
+    heap_caps_free(wav);
+
+    const char *lang = s_attempt_lang == LANG_MS ? "Malay (Bahasa Melayu)" : "Mandarin Chinese";
+    char ask[160];
+    snprintf(ask, sizeof(ask), "The child was asked to say the %s word: %s. Did they say it?", lang, s_attempt_word);
+    cJSON *body = cJSON_CreateObject();
+    cJSON_AddStringToObject(body, "model", "gpt-audio");
+    const char *mods[] = {"text"};
+    cJSON_AddItemToObject(body, "modalities", cJSON_CreateStringArray(mods, 1));
+    cJSON *msgs = cJSON_AddArrayToObject(body, "messages");
+    cJSON *sys = cJSON_CreateObject();
+    cJSON_AddStringToObject(sys, "role", "system");
+    cJSON_AddStringToObject(sys, "content",
+                            "You check a young child's (age 3-6) pronunciation in a language game. Be kind and "
+                            "lenient: accents, child speech and approximate tones count as yes, and when it is close, "
+                            "answer yes. Answer no only if it is clearly a different word, silence, or English instead "
+                            "of the target language. Reply with exactly one word: yes or no.");
+    cJSON_AddItemToArray(msgs, sys);
+    cJSON *user = cJSON_CreateObject();
+    cJSON_AddStringToObject(user, "role", "user");
+    cJSON *content = cJSON_AddArrayToObject(user, "content");
+    cJSON *q = cJSON_CreateObject();
+    cJSON_AddStringToObject(q, "type", "text");
+    cJSON_AddStringToObject(q, "text", ask);
+    cJSON_AddItemToArray(content, q);
+    cJSON *a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "type", "input_audio");
+    cJSON *ia = cJSON_AddObjectToObject(a, "input_audio");
+    cJSON_AddItemToObject(ia, "data", cJSON_CreateStringReference(b64));
+    cJSON_AddStringToObject(ia, "format", "wav");
+    cJSON_AddItemToArray(content, a);
+    cJSON_AddItemToArray(msgs, user);
+    char *payload = cJSON_PrintUnformatted(body);
+    cJSON_Delete(body);
+    heap_caps_free(b64);
+    if (!payload) {
+        s_attempt = ATTEMPT_CORRECT;
+        return;
+    }
+    http_result_t res = {0};
+    const TickType_t t0 = xTaskGetTickCount();
+    const esp_err_t err =
+        openai_request(OPENAI_CHAT_URL, HTTP_METHOD_POST, (const uint8_t *)payload, strlen(payload), NULL, &res);
+    cJSON_free(payload);
+    if (err != ESP_OK || res.status != 200) {
+        ESP_LOGW(TAG, "judge failed (HTTP %d) -> counting as correct", res.status);
+        s_attempt = ATTEMPT_CORRECT;
+        return;
+    }
+    bool yes = true;
+    cJSON *root = cJSON_Parse((const char *)s_resp);
+    const cJSON *msg = cJSON_GetObjectItem(cJSON_GetArrayItem(cJSON_GetObjectItem(root, "choices"), 0), "message");
+    const cJSON *text = cJSON_GetObjectItem(msg, "content");
+    if (cJSON_IsString(text)) {
+        yes = strncasecmp(text->valuestring, "no", 2) != 0;
+    }
+    cJSON_Delete(root);
+    ESP_LOGI(TAG, "judge (%s): target='%s' -> %s (%u ms)", s_attempt_lang == LANG_MS ? "BM" : "ZH", s_attempt_word,
+             yes ? "YES" : "NO", (unsigned)((xTaskGetTickCount() - t0) * portTICK_PERIOD_MS));
+    s_attempt = yes ? ATTEMPT_CORRECT : ATTEMPT_WRONG;
+}
+
 static void run_attempt(void)
 {
     s_attempt_requested = false;
+    if (s_attempt_lang != LANG_EN) {
+        run_attempt_judge();
+        return;
+    }
     const size_t pcm_bytes = s_attempt_samples * 2;
     static const char *boundary = "fyfAttemptB0undary";
     char prompt[96];

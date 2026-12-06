@@ -93,6 +93,9 @@ static struct {
     int detail_index;    /* store index shown on the detail screen */
     find_state_t detail_state;
     esp_timer_handle_t motor_timer;
+    bool sos_active;          /* red SOS screen is showing */
+    sos_state_t sos_shown;
+    TickType_t sos_retry_at;
     int volume_level;
 } s;
 
@@ -108,6 +111,7 @@ typedef enum {
     L_AGAIN,      /* "Try again!" playing, then repeat the prompt */
     L_FINISH,     /* "Great job!" playing, then show the buttons again */
     L_PROMPT,     /* older photo: wait for + play "Say it with me: <word>!" */
+    L_BONUS,      /* English done: wait for + play the BM / Mandarin bonus round */
 } lesson_phase_t;
 
 #define LESSON_MAX_TRIES   3
@@ -118,14 +122,20 @@ static struct {
     uint32_t serial;
     int tries;
     TickType_t t;
-    char word[32];
-    bool need_prompt; /* answer has no "Say it with me" yet (older photo) */
+    char word[112];       /* shown on the bar: "bottle", "botol", "瓶子 píngzi" */
+    char judge_word[112]; /* sent to the checker: "bottle", "botol", "瓶子 (píngzi)" */
+    lesson_lang_t lang;  /* English first, then the bonus language */
+    bool bonus_done;
+    bool need_prompt;    /* answer has no "Say it with me" yet (older photo) */
     int16_t *rec;
 } L;
 
 static void lesson_start(uint32_t serial)
 {
     memset(L.word, 0, sizeof(L.word));
+    memset(L.judge_word, 0, sizeof(L.judge_word));
+    L.lang = LANG_EN;
+    L.bonus_done = false;
     L.serial = serial;
     L.tries = 0;
     L.t = xTaskGetTickCount();
@@ -144,7 +154,7 @@ static void lesson_cancel(void)
 static void play_say_prompt(void)
 {
     char path[32];
-    photo_store_make_path(L.serial, "say", path, sizeof(path));
+    photo_store_make_path(L.serial, L.lang == LANG_EN ? "say" : "bsy", path, sizeof(path));
     if (audio_play_file(path) != ESP_OK) {
         photo_store_make_path(L.serial, "pcm", path, sizeof(path));
         audio_play_file(path);
@@ -177,6 +187,7 @@ static void lesson_step(void)
             photo_store_make_path(L.serial, "pcm", path, sizeof(path));
             audio_play_file(path);
             strlcpy(L.word, r.state == AI_STATE_DANGER ? "" : r.word, sizeof(L.word));
+            strlcpy(L.judge_word, L.word, sizeof(L.judge_word));
             L.need_prompt = r.word_derived;
             if (L.need_prompt) {
                 ai_worker_ensure_say(L.serial);
@@ -212,7 +223,7 @@ static void lesson_step(void)
         ++L.tries;
         if (rec == ESP_OK && n > 0) {
             fyf_ui_lesson(LESSON_CHECKING, L.word);
-            ai_worker_check_attempt(L.rec, n, L.word);
+            ai_worker_check_attempt(L.rec, n, L.judge_word, L.lang);
             L.phase = L_CHECK;
         } else if (L.tries >= LESSON_MAX_TRIES) {
             fyf_ui_lesson(LESSON_GREAT, L.word);
@@ -234,7 +245,7 @@ static void lesson_step(void)
         if (a == ATTEMPT_CORRECT) {
             fyf_ui_lesson_heard(LESSON_GREAT, L.word, heard[0] ? heard : NULL);
             buzz(120);
-            audio_play_clip(CLIP_GREAT);
+            audio_play_clip(L.lang == LANG_MS ? CLIP_GREAT_MS : L.lang == LANG_ZH ? CLIP_GREAT_ZH : CLIP_GREAT);
             L.t = xTaskGetTickCount();
             L.phase = L_FINISH;
         } else if (a == ATTEMPT_WRONG) {
@@ -275,10 +286,51 @@ static void lesson_step(void)
     }
     case L_FINISH:
         if (audio_done(800)) {
+            if (!L.bonus_done) { /* English done: now the BM / Mandarin bonus */
+                L.t = xTaskGetTickCount();
+                L.phase = L_BONUS;
+                break;
+            }
             fyf_ui_lesson(LESSON_HIDDEN, NULL);
             L.phase = L_IDLE;
         }
         break;
+    case L_BONUS: {
+        ai_result_t r;
+        ai_worker_get(L.serial, &r);
+        const lesson_lang_t lang = ai_bonus_lang(L.serial);
+        const bool have_words = lang == LANG_MS ? r.word_ms[0] : r.word_zh[0];
+        if (!have_words) { /* older photo without translations: no bonus */
+            fyf_ui_lesson(LESSON_HIDDEN, NULL);
+            L.phase = L_IDLE;
+            break;
+        }
+        if (!r.has_bonus) {
+            ai_worker_ensure_say(L.serial); /* also builds the bonus clips */
+            if ((xTaskGetTickCount() - L.t) > pdMS_TO_TICKS(9000)) {
+                fyf_ui_lesson(LESSON_HIDDEN, NULL);
+                L.phase = L_IDLE;
+            }
+            break;
+        }
+        L.bonus_done = true;
+        L.lang = lang;
+        L.tries = 0;
+        if (lang == LANG_MS) {
+            strlcpy(L.word, r.word_ms, sizeof(L.word));
+            strlcpy(L.judge_word, r.word_ms, sizeof(L.judge_word));
+        } else {
+            snprintf(L.word, sizeof(L.word), "%s %s", r.word_zh, r.word_py);
+            snprintf(L.judge_word, sizeof(L.judge_word), "%s (%s)", r.word_zh, r.word_py);
+        }
+        char path[32];
+        photo_store_make_path(L.serial, "bon", path, sizeof(path));
+        audio_play_file(path); /* "Now in Malay! Bottle in Malay is botol. Say it with me: botol!" */
+        fyf_ui_lesson(LESSON_TALKING, L.word);
+        L.t = xTaskGetTickCount();
+        L.phase = L_ANSWER;
+        break;
+    }
     default:
         L.phase = L_IDLE;
         break;
@@ -652,6 +704,23 @@ static void refresh_live(void)
             s.result_state = st;
             fyf_ui_update_result(r.name, st);
         }
+    } else if (s.state == ST_MESSAGE && s.sos_active) {
+        const sos_state_t st = ai_worker_sos_state();
+        if (st != s.sos_shown) {
+            s.sos_shown = st;
+            if (st == SOS_SENT) {
+                fyf_ui_sos_status(LV_SYMBOL_OK " Phone alerted!", true);
+            } else if (st == SOS_FAILED) {
+                fyf_ui_sos_status("Couldn't reach phone - retrying...", false);
+                s.sos_retry_at = xTaskGetTickCount() + pdMS_TO_TICKS(3000);
+            } else {
+                fyf_ui_sos_status(ai_worker_wifi_connected() ? "Sending to your grown-up's phone..."
+                                                             : "Waiting for Wi-Fi...", false);
+            }
+        }
+        if (st == SOS_FAILED && (int32_t)(xTaskGetTickCount() - s.sos_retry_at) >= 0) {
+            ai_worker_send_sos(); /* keep trying until it gets through */
+        }
     } else if (s.state == ST_FINDS) {
         for (int i = 0; i < s.find_count; ++i) {
             ai_result_t r;
@@ -764,9 +833,15 @@ static void do_retake(void)
 static void do_sos(void)
 {
     ESP_LOGW(TAG, "SOS!");
+    L.phase = L_IDLE;             /* stop any word game */
+    ai_worker_set_waiting_tap(0);
     buzz(900);
-    audio_play_clip(CLIP_SOS);
-    ai_worker_send_sos();
+    audio_play_clip(CLIP_SOS);    /* "Don't worry! I'm calling your grown-up right now." */
+    ai_worker_send_sos();         /* ntfy: phone alarm + location + last photo */
+    s.state = ST_MESSAGE;
+    s.sos_active = true;
+    s.sos_shown = SOS_IDLE;
+    fyf_ui_show_sos();            /* "I'm OK" -> back to Home */
 }
 
 static void handle(const ui_cmd_t *cmd)
@@ -848,6 +923,7 @@ static void handle(const ui_cmd_t *cmd)
         case ST_FINDS:
         case ST_TASKS:
         case ST_MESSAGE:
+            s.sos_active = false;
             go_home();
             break;
         default:

@@ -222,7 +222,7 @@ esp_err_t photo_store_delete(uint32_t index)
         return ESP_ERR_INVALID_ARG;
     }
     const uint32_t serial = s_serials[index];
-    static const char *exts[] = {"jpg", "jsn", "pcm", "thb"};
+    static const char *exts[] = {"jpg", "jsn", "pcm", "thb", "say", "bon", "bsy"};
     for (size_t i = 0; i < sizeof(exts) / sizeof(exts[0]); ++i) {
         char path[32];
         photo_store_make_path(serial, exts[i], path, sizeof(path));

@@ -80,5 +80,10 @@ void fyf_ui_show_detail(const uint16_t *rgb565, int width, int height, const cha
                         const char *when, find_state_t state);
 void fyf_ui_update_detail(const char *name, const char *fact, find_state_t state);
 
+/* Red "SOS sent!" screen with an "I'm OK" button (sends UI_CMD_BACK). */
+void fyf_ui_show_sos(void);
+/* Delivery line on the SOS screen, e.g. "Phone alerted!". */
+void fyf_ui_sos_status(const char *text, bool ok);
+
 /* Full-screen message, e.g. "Picture not found". */
 void fyf_ui_show_message(const char *title, const char *body);

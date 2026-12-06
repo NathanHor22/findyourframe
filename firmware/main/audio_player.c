@@ -45,6 +45,8 @@ DECLARE_CLIP(great)
 DECLARE_CLIP(tryagain)
 DECLARE_CLIP(goodtry)
 DECLARE_CLIP(noheard)
+DECLARE_CLIP(great_ms)
+DECLARE_CLIP(great_zh)
 
 typedef struct {
     const uint8_t *start;
@@ -134,6 +136,8 @@ esp_err_t audio_player_init(void)
     s_clips[CLIP_TRYAGAIN] = (clip_ref_t){tryagain_pcm_start, tryagain_pcm_end};
     s_clips[CLIP_GOODTRY] = (clip_ref_t){goodtry_pcm_start, goodtry_pcm_end};
     s_clips[CLIP_NOHEARD] = (clip_ref_t){noheard_pcm_start, noheard_pcm_end};
+    s_clips[CLIP_GREAT_MS] = (clip_ref_t){great_ms_pcm_start, great_ms_pcm_end};
+    s_clips[CLIP_GREAT_ZH] = (clip_ref_t){great_zh_pcm_start, great_zh_pcm_end};
 
     s_mic = bsp_audio_codec_microphone_init();
     if (s_mic && esp_codec_dev_open(s_mic, &(esp_codec_dev_sample_info_t){.sample_rate = AUDIO_SAMPLE_RATE,

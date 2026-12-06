@@ -35,6 +35,9 @@ extern const uint8_t nunito_800_ttf_start[] asm("_binary_nunito_800_ttf_start");
 extern const uint8_t nunito_800_ttf_end[] asm("_binary_nunito_800_ttf_end");
 extern const uint8_t nunito_700_ttf_start[] asm("_binary_nunito_700_ttf_start");
 extern const uint8_t nunito_700_ttf_end[] asm("_binary_nunito_700_ttf_end");
+/* Noto Sans SC Bold, 3755 common characters + pinyin: Chinese words in the BM / Mandarin bonus round. */
+extern const uint8_t cjk_700_ttf_start[] asm("_binary_cjk_700_ttf_start");
+extern const uint8_t cjk_700_ttf_end[] asm("_binary_cjk_700_ttf_end");
 
 static const lv_font_t *f_title; /* 46 px ExtraBold */
 static const lv_font_t *f_big;   /* 38 px ExtraBold */
@@ -53,6 +56,7 @@ static lv_obj_t *s_grid_cards[200];
 static int s_grid_count;
 static lv_obj_t *s_detail_name, *s_detail_fact, *s_detail_pill;
 static lv_obj_t *s_result_title;
+static lv_obj_t *s_sos_status;
 static lv_obj_t *s_result_btns[2];
 static lv_obj_t *s_lesson_bar, *s_lesson_label;
 
@@ -87,6 +91,7 @@ static lv_obj_t *new_screen(uint32_t bg)
     s_grid_count = 0;
     s_detail_name = s_detail_fact = s_detail_pill = NULL;
     s_result_title = NULL;
+    s_sos_status = NULL;
     s_result_btns[0] = s_result_btns[1] = NULL;
     s_lesson_bar = s_lesson_label = NULL;
 
@@ -204,8 +209,63 @@ static const lv_font_t *load_font(const uint8_t *start, const uint8_t *end, int 
         ESP_LOGW(TAG, "Nunito %dpx failed, using built-in font", px);
         return fallback;
     }
-    f->fallback = &lv_font_montserrat_28; /* arrows / symbols */
+    /* Chinese characters / pinyin tones first, then built-in arrows and symbols. */
+    lv_font_t *cjk = lv_tiny_ttf_create_data(cjk_700_ttf_start, (size_t)(cjk_700_ttf_end - cjk_700_ttf_start), px);
+    if (cjk) {
+        cjk->fallback = &lv_font_montserrat_28;
+        f->fallback = cjk;
+    } else {
+        f->fallback = &lv_font_montserrat_28;
+    }
     return f;
+}
+
+/* Triple-tap anywhere on the screen = SOS (demo). */
+static void triple_tap_cb(lv_event_t *e)
+{
+    (void)e;
+    static uint32_t taps[3];
+    taps[0] = taps[1];
+    taps[1] = taps[2];
+    taps[2] = lv_tick_get();
+    if (taps[0] && taps[2] - taps[0] < 800) {
+        taps[0] = taps[1] = taps[2] = 0;
+        post(UI_CMD_BTN_SOS, 0);
+    }
+}
+
+void fyf_ui_show_sos(void)
+{
+    if (!lock()) {
+        return;
+    }
+    lv_obj_t *scr = new_screen(C_CORAL);
+    lv_obj_t *t = text(scr, "SOS sent!", f_title, C_WHITE);
+    lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 70);
+    lv_obj_t *ring = box(scr, (SCR_W - 150) / 2, 140, 150, 150, C_WHITE, LV_RADIUS_CIRCLE);
+    lv_obj_t *bell = text(ring, LV_SYMBOL_BELL, &lv_font_montserrat_36, C_CORAL);
+    lv_obj_set_style_transform_scale(bell, 512, 0);
+    lv_obj_center(bell);
+    lv_obj_t *b = text(scr, "Your grown-up is coming.\nStay where you are!", f_med, C_WHITE);
+    lv_obj_align(b, LV_ALIGN_TOP_MID, 0, 296);
+    button(scr, 28, 392, 424, 72, C_WHITE, 36, "I'm OK", f_big, C_CORAL, UI_CMD_BACK);
+    lv_obj_t *status = text(scr, "Sending to your grown-up's phone...", f_body, C_WHITE);
+    lv_obj_align(status, LV_ALIGN_TOP_MID, 0, 28);
+    load(scr);
+    s_sos_status = status;
+    bsp_display_unlock();
+}
+
+void fyf_ui_sos_status(const char *msg, bool ok)
+{
+    if (!lock()) {
+        return;
+    }
+    if (s_sos_status) {
+        lv_label_set_text(s_sos_status, msg);
+        lv_obj_set_style_text_color(s_sos_status, lv_color_hex(ok ? C_YELLOW : C_WHITE), 0);
+    }
+    bsp_display_unlock();
 }
 
 esp_err_t fyf_ui_init(uint16_t *preview_buffer, int width, int height, QueueHandle_t cmd_queue)
@@ -221,6 +281,11 @@ esp_err_t fyf_ui_init(uint16_t *preview_buffer, int width, int height, QueueHand
     f_big = load_font(nunito_800_ttf_start, nunito_800_ttf_end, 38, &lv_font_montserrat_36);
     f_med = load_font(nunito_800_ttf_start, nunito_800_ttf_end, 30, &lv_font_montserrat_28);
     f_body = load_font(nunito_700_ttf_start, nunito_700_ttf_end, 24, &lv_font_montserrat_20);
+    for (lv_indev_t *in = lv_indev_get_next(NULL); in; in = lv_indev_get_next(in)) {
+        if (lv_indev_get_type(in) == LV_INDEV_TYPE_POINTER) {
+            lv_indev_add_event_cb(in, triple_tap_cb, LV_EVENT_PRESSED, NULL);
+        }
+    }
     bsp_display_unlock();
     return ESP_OK;
 }
@@ -503,7 +568,7 @@ void fyf_ui_lesson_heard(lesson_ui_t phase, const char *word, const char *heard)
         uint32_t bg = C_YELLOW, fg = C_INK;
         switch (phase) {
         case LESSON_LISTEN:
-            snprintf(buf, sizeof(buf), "Your turn! Say \"%s\"", word ? word : "");
+            snprintf(buf, sizeof(buf), "Say: %s", word ? word : "");
             break;
         case LESSON_CHECKING:
             snprintf(buf, sizeof(buf), "Listening...");
